@@ -1,0 +1,14 @@
+# Copyright (C) 2026 Keel contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "keel-engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Channel mixer and app routing rules. No sound-card code."
+
+[dependencies]
+keel-dsp = { workspace = true }
+keel-config = { workspace = true }

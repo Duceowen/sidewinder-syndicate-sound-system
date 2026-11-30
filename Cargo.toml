@@ -1,0 +1,31 @@
+# Copyright (C) 2026 Keel contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/keel-dsp",
+    "crates/keel-config",
+    "crates/keel-engine",
+    "crates/keel-backend",
+    "crates/keel-app",
+]
+
+[workspace.package]
+version = "0.1.8"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+keel-dsp = { path = "crates/keel-dsp" }
+keel-config = { path = "crates/keel-config" }
+keel-engine = { path = "crates/keel-engine" }
+keel-backend = { path = "crates/keel-backend" }
