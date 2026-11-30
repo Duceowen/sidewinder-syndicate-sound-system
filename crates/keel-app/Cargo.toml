@@ -10,7 +10,7 @@ license.workspace = true
 description = "Keel desktop app."
 
 [[bin]]
-name = "keel"
+name = "sidewinder-syndicate-sound-system"
 path = "src/main.rs"
 
 [dependencies]

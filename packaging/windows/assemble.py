@@ -32,10 +32,10 @@ def main() -> int:
         return 1
     out_dir = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else ROOT / "dist"
     out_dir.mkdir(parents=True, exist_ok=True)
-    name = f"keel-{version()}-windows-x86_64.zip"
+    name = f"sidewinder-syndicate-sound-system-{version()}-windows-x86_64.zip"
     dest = out_dir / name
     files = [
-        (exe, "keel.exe"),
+        (exe, "sidewinder-syndicate-sound-system.exe"),
         (ROOT / "assets" / "keel.ico", "keel.ico"),
         (ROOT / "assets" / "keel.png", "keel.png"),
         (ROOT / "packaging" / "windows" / "TESTING.md", "TESTING.md"),

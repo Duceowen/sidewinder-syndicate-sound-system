@@ -21,7 +21,7 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
       - name: Package
         shell: bash
-        run: python packaging/windows/assemble.py target/release/keel.exe dist
+        run: python packaging/windows/assemble.py target/release/sidewinder-syndicate-sound-system.exe dist
       - uses: actions/upload-artifact@v4
         with:
           name: keel-windows-x86_64
