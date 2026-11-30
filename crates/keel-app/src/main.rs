@@ -51,13 +51,13 @@ Usage: keel [--background] [--console]
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1500.0, 960.0])
             .with_min_inner_size([1200.0, 760.0])
-            .with_title("Sidewinder Syndicate Sound System")
+            .with_title("Keel")
             .with_icon(icon)
             .with_visible(!background),
         ..Default::default()
     };
     eframe::run_native(
-        "Sidewinder Syndicate Sound System",
+        "Keel",
         options,
         Box::new(move |cc| {
             let app = KeelApp::new(cc, background);
