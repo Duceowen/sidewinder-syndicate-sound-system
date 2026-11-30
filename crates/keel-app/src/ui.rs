@@ -1454,8 +1454,8 @@ fn voice_output_id(outputs: &[keel_backend::AudioDevice], headphones: &str) -> S
 fn init_tray(ctx: egui::Context) -> Option<TrayState> {
     use tray_icon::{menu::{Menu, MenuEvent, MenuItem}, TrayIconBuilder, TrayIconEvent};
     let menu = Menu::new();
-    let show = MenuItem::new("Show Keel", true, None);
-    let quit = MenuItem::new("Quit Keel", true, None);
+    let show = MenuItem::new("Show Sidewinder", true, None);
+    let quit = MenuItem::new("Quit Sidewinder", true, None);
     let show_id = show.id().clone();
     let quit_id = quit.id().clone();
     let _ = menu.append(&show);
