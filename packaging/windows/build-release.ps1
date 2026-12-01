@@ -2,6 +2,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$Exe,
+    [string]$CommandCenterExe = '',
     [string]$OutDir = ''
 )
 
@@ -33,8 +34,13 @@ $copies = @(
     @{ From = (Join-Path $PSScriptRoot 'TESTING.md'); To = 'TESTING.md' },
     @{ From = (Join-Path $PSScriptRoot 'install-sidewinder.ps1'); To = 'install-sidewinder.ps1' },
     @{ From = (Join-Path $PSScriptRoot 'uninstall-sidewinder.ps1'); To = 'uninstall-sidewinder.ps1' },
-    @{ From = (Join-Path $PSScriptRoot 'Install Sidewinder.cmd'); To = 'Install Sidewinder.cmd' }
+    @{ From = (Join-Path $PSScriptRoot 'Install Sidewinder.cmd'); To = 'Install Sidewinder.cmd' },
+    @{ From = (Join-Path $root 'COMMAND-CENTER.md'); To = 'COMMAND-CENTER.md' },
+    @{ From = (Join-Path $PSScriptRoot 'Start Command Center.cmd'); To = 'Start Command Center.cmd' }
 )
+if ($CommandCenterExe -and (Test-Path -LiteralPath $CommandCenterExe)) {
+    $copies += @{ From = $CommandCenterExe; To = 'sidewinder-command-center.exe' }
+}
 
 $runtime = Join-Path $PSScriptRoot 'runtime'
 Get-ChildItem -LiteralPath $runtime -File -ErrorAction SilentlyContinue | ForEach-Object {

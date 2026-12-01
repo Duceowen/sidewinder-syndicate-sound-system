@@ -8,6 +8,7 @@ Get-Process -Name 'sidewinder-syndicate-sound-system*' -ErrorAction SilentlyCont
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 Remove-ItemProperty -Path $runKey -Name 'Sidewinder' -ErrorAction SilentlyContinue
 Remove-ItemProperty -Path $runKey -Name 'Keel' -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path $runKey -Name 'SidewinderCommandCenter' -ErrorAction SilentlyContinue
 
 $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Sidewinder'
 Remove-Item -LiteralPath $startMenu -Recurse -Force -ErrorAction SilentlyContinue
