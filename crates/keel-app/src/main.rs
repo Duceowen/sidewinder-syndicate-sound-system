@@ -126,6 +126,16 @@ fn init_log() {
         eprintln!("Keel could not create {}: {err}", dir.display());
     }
     let path = dir.join("keel.log");
+    // The mixer logs metrics every second. Rotate before appending so a long
+    // session cannot leave a multi-hundred-megabyte log behind.
+    const LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > LOG_MAX_BYTES {
+            let old = dir.join("keel.log.old");
+            let _ = std::fs::remove_file(&old);
+            let _ = std::fs::rename(&path, &old);
+        }
+    }
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
