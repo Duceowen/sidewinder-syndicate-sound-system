@@ -2,6 +2,16 @@
 
 Sidewinder is a normal Windows program. Pinokio is only an optional launcher.
 
+## GitHub installer
+
+Download `Sidewinder-Setup-<version>.zip` from GitHub Releases, unzip it, and
+run `Install Sidewinder.cmd`. The wizard chooses the install folder, optionally
+creates a desktop shortcut, optionally enables Start with Windows, and can
+launch the app when finished. No administrator rights are required.
+
+The installer writes per-user Start Menu shortcuts and can be removed with the
+Uninstall Sidewinder shortcut. Settings and logs are kept on uninstall.
+
 ## Portable folder
 
 Copy these files into one folder:
