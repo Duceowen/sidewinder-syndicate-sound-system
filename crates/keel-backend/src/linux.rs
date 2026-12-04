@@ -126,6 +126,14 @@ impl Session {
         })
     }
 
+    pub fn arm_mic_test(&self) {}
+
+    pub fn replay_mic_test(&self) {}
+
+    pub fn mic_test_state(&self) -> u8 {
+        0
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             apps: self
@@ -214,7 +222,9 @@ impl Session {
 
     pub fn cancel_target_enrollment(&self) {
         self.shared.target_enroll.store(false, Ordering::Relaxed);
-        self.shared.target_enroll_cancel.store(true, Ordering::Relaxed);
+        self.shared
+            .target_enroll_cancel
+            .store(true, Ordering::Relaxed);
         if let Ok(mut slot) = self.shared.target_enrollment.lock() {
             *slot = None;
         }
@@ -276,6 +286,12 @@ impl Drop for Session {
             let _ = thread.join();
         }
     }
+}
+
+/// The checkbox follows the autostart file that is actually on disk.
+/// Launch does not create or delete that file.
+pub fn reconcile_login_startup() -> Result<bool, String> {
+    Ok(autostart_dir().join("keel.desktop").is_file())
 }
 
 pub fn set_start_on_login(enabled: bool) -> Result<(), String> {

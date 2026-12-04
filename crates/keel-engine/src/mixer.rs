@@ -139,8 +139,14 @@ pub struct BlockPeaks {
 struct IncomingChain {
     gate: Gate,
     compressor: Compressor,
-    highpass: Biquad,
-    lowpass: Biquad,
+    /// Separate state per ear. One shared filter would smear the stereo image.
+    highpass: [Biquad; 2],
+    lowpass: [Biquad; 2],
+    highpass_on: bool,
+    lowpass_on: bool,
+    lowpass_hz: f32,
+    filters_ready: bool,
+    far: keel_dsp::FarEndCleaner,
 }
 
 impl IncomingChain {
@@ -148,26 +154,67 @@ impl IncomingChain {
         Self {
             gate: Gate::new(SAMPLE_RATE),
             compressor: Compressor::new(SAMPLE_RATE),
-            highpass: Biquad::identity(),
-            lowpass: Biquad::identity(),
+            highpass: [Biquad::identity(), Biquad::identity()],
+            lowpass: [Biquad::identity(), Biquad::identity()],
+            highpass_on: false,
+            lowpass_on: false,
+            lowpass_hz: 0.0,
+            filters_ready: false,
+            far: keel_dsp::FarEndCleaner::new(),
         }
     }
 
     fn set(&mut self, params: &keel_config::IncomingCleanupConfig) {
         self.gate.set(&params.gate, SAMPLE_RATE);
         self.compressor.set(&params.compressor, SAMPLE_RATE);
-        self.highpass = if params.highpass {
-            Biquad::design(FilterKind::HighPass, 80.0, 0.0, 0.707, SAMPLE_RATE)
-        } else {
-            Biquad::identity()
-        };
         let low = params.lowpass_hz.clamp(1_000.0, 20_000.0);
-        self.lowpass = Biquad::design(FilterKind::LowPass, low, 0.0, 0.707, SAMPLE_RATE);
+        // A cutoff at the Nyquist is a no-op, and skipping it keeps the air.
+        let lowpass_on = low < 19_000.0;
+        if !self.filters_ready
+            || params.highpass != self.highpass_on
+            || lowpass_on != self.lowpass_on
+            || (self.lowpass_hz - low).abs() > 0.5
+        {
+            self.filters_ready = true;
+            self.highpass_on = params.highpass;
+            self.lowpass_on = lowpass_on;
+            self.lowpass_hz = low;
+            let high = if params.highpass {
+                Biquad::design(FilterKind::HighPass, 80.0, 0.0, 0.707, SAMPLE_RATE)
+            } else {
+                Biquad::identity()
+            };
+            self.highpass = [high, high];
+            let lowpass = if lowpass_on {
+                Biquad::design(FilterKind::LowPass, low, 0.0, 0.707, SAMPLE_RATE)
+            } else {
+                Biquad::identity()
+            };
+            self.lowpass = [lowpass, lowpass];
+        }
+        self.far.set_amounts(params.denoise, params.dereverb);
+    }
+
+    fn process_block(&mut self, interleaved: &mut [f32]) {
+        self.far.process_interleaved(interleaved);
+        for frame in interleaved.chunks_mut(2) {
+            let (left, right) = self.process_pair(frame[0], frame[1]);
+            frame[0] = left;
+            frame[1] = right;
+        }
     }
 
     fn process_pair(&mut self, left: f32, right: f32) -> (f32, f32) {
-        let left = self.highpass.process(self.lowpass.process(left));
-        let right = self.highpass.process(self.lowpass.process(right));
+        let left = self.highpass[0].process(if self.lowpass_on {
+            self.lowpass[0].process(left)
+        } else {
+            left
+        });
+        let right = self.highpass[1].process(if self.lowpass_on {
+            self.lowpass[1].process(right)
+        } else {
+            right
+        });
         let level = left.abs().max(right.abs());
         let gain = self.gate.gain_for(level) * self.compressor.gain_for(level);
         (left * gain, right * gain)
@@ -437,13 +484,12 @@ impl Mixer {
                 self.strips[ch].cleanup.set(&cleanup);
                 for frame in 0..frames {
                     let i = frame * 2;
-                    let (left, right) =
-                        self.strips[ch]
-                            .cleanup
-                            .process_pair(input[i], input[i + 1]);
-                    self.scratch[i] = left;
-                    self.scratch[i + 1] = right;
+                    self.scratch[i] = input[i];
+                    self.scratch[i + 1] = input[i + 1];
                 }
+                self.strips[ch]
+                    .cleanup
+                    .process_block(&mut self.scratch[..frames * 2]);
             } else {
                 for frame in 0..frames {
                     let i = frame * 2;
@@ -534,7 +580,10 @@ impl Mixer {
         };
         let level_voice = matches!(
             params.mic.voice.mode,
-            keel_dsp::VoiceMode::Light | keel_dsp::VoiceMode::Strong | keel_dsp::VoiceMode::Isolate
+            keel_dsp::VoiceMode::Smooth
+                | keel_dsp::VoiceMode::Light
+                | keel_dsp::VoiceMode::Strong
+                | keel_dsp::VoiceMode::Isolate
         );
         if params.mic.highpass != self.mic.highpass_on {
             self.mic.highpass_on = params.mic.highpass;
@@ -677,6 +726,9 @@ mod tests {
             // Most tests measure the fader, not the leveler.
             channel.auto_level = false;
             channel.background_mode = false;
+            channel.cleanup.enabled = false;
+            channel.cleanup.denoise = 0.0;
+            channel.cleanup.dereverb = 0.0;
         }
         config.mic.gate.enabled = false;
         config.mic.voice.mode = VoiceMode::Off;
@@ -748,7 +800,11 @@ mod tests {
         let zero = constant(0.0, BLOCK_FRAMES);
         let (hp, stream, _) = run(&mut mixer, &params, [&game, &chat, &zero, &zero], &zero);
         // Headphones get the 1.25 master makeup. The stream does not.
-        assert!((rms(&hp) - 0.25).abs() < 0.01, "headphones rms {}", rms(&hp));
+        assert!(
+            (rms(&hp) - 0.25).abs() < 0.01,
+            "headphones rms {}",
+            rms(&hp)
+        );
         assert!(
             (rms(&stream) - 0.2).abs() < 0.01,
             "stream rms {}",

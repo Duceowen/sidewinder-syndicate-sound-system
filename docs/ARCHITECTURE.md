@@ -63,19 +63,24 @@ This path has been cross-compiled. It has not been run on a Windows machine in t
 
 Order on the microphone, after the mono sum:
 
-1. Voice cleaner (off, light, strong, or isolate)
-2. Noise gate
-3. Compressor
-4. Equalizer
-5. Volume
+1. Optional high-pass (80 Hz)
+2. Voice cleaner (off, smooth, light, strong, or isolate) and, in My voice, the speaker gate
+3. Noise gate
+4. Compressor
+5. Equalizer
+6. Volume
 
-The cleaner always returns as many samples as it was given. The first frame is silence while the buffer fills; after that the delay is constant.
+The cleaner always returns as many samples as it was given. The first few milliseconds are silence while the buffer fills; after that the delay is constant. The figures below are the lags measured by `measured_delays_match_the_published_ones` on a chirp.
 
-| Mode | Implementation | Frame | Algorithmic delay | Notes |
-| --- | --- | --- | --- | --- |
-| Light | `nnnoiseless` (RNNoise, BSD-3-Clause) | 480 samples, 10 ms, 48 kHz | about 20 ms including our buffer | Input is scaled to 16-bit range, which is what this model expects. A debug build processes 1 second of audio in under 1 second; release is faster. Good at steady noise. Other speech is kept, because the model thinks speech is the signal. |
-| Strong | `dfn3_rs` (DeepFilterNet3, weights embedded, MIT OR Apache-2.0) | 480 samples, 48 kHz | about 40 ms (the model's 30 ms lookahead plus our buffer) | Allocation-free after construction. Strength maps to the model's attenuation limit, up to 60 dB. Better on non-stationary noise: television, dishes, a noisy room. |
-| Isolate | `hush-vani` (Hush, a DeepFilterNet3 derivative aimed at background speech, Apache-2.0, weights embedded) | 160 samples at 16 kHz | about 20 ms | We average each three 48 kHz samples into one, run the model, and hold each result for three samples on the way back. This is the mode that also turns down quieter voices. It is not a speaker identity check. A voice as loud as yours on the same microphone is still there. The streaming step allocates; it is acceptable for one microphone, and it is the piece to make allocation-free if the CPU profile asks for it. |
+| Mode | Implementation | Algorithmic delay | Notes |
+| --- | --- | --- | --- |
+| Smooth | Full-band spectral floor in this crate. No extra model. | 1024 samples, 21.3 ms | The recommended sound. Stays at 48 kHz. Turns down bins that sit at a steady level (a fan, hiss) and leaves harmonics, including the top octave, in place. |
+| Light | `nnnoiseless` (RNNoise, BSD-3-Clause) | 480 samples, 10 ms | Input is scaled to 16-bit range, which is what this model expects. A debug build processes 1 second of audio in under 1 second; release is faster. Good at steady noise. Other speech is kept, because the model thinks speech is the signal. |
+| Strong | `dfn3_rs` (DeepFilterNet3, weights embedded, MIT OR Apache-2.0) | 1920 samples, 40 ms | The model's published 30 ms plus our queued 10 ms frame. Allocation-free after construction. Strength maps to the model's attenuation limit, up to 60 dB. Better on non-stationary noise: television, dishes, a noisy room. |
+| Isolate | `hush-vani` (Hush, a DeepFilterNet3 derivative aimed at background speech, Apache-2.0, weights embedded) | 1037 samples, 21.6 ms | The model is 16 kHz and lags by one 10 ms hop. Keel low-passes and decimates with a 96-tap linear-phase filter, reconstructs the same way, and mixes the original air above about 7.6 kHz back in. That air is never taken more than about 5 dB down, so the voice does not collapse to a telephone band. Someone as loud as you, on the same microphone, still comes through. The model is still the CPU cost; the resampling is not. |
+| My voice | WeSpeaker resnet34, 26,530,309 bytes, CC BY 4.0 | 4800 samples, 100 ms | The microphone is delayed by a fixed 100 ms. The embedding runs on a side thread against a 400 ms window and only updates a gain. A slow result does not hold the audio, and it does not add delay on top of the 100 ms. The old path waited out a 750 ms window plus the inference. |
+
+Chat cleanup, when enabled, runs a second full-band stage on that channel before the fader: the same kind of steady-noise floor, plus a short memory of each bin's peak so a decaying room tail is turned down more than the syllable that made it. There is no far-end reference, so a clean delayed copy of a whole sentence cannot be separated from a quieter voice. The stage adds 512 samples, 10.7 ms, and it does not low-pass the voice. It is on for the Chat channel unless a saved config had already chosen otherwise.
 
 Models are built the first time that mode is selected, not at every test, so the light path stays cheap. Construction of the heavy models is the one hitch; after that the strong model does not allocate.
 

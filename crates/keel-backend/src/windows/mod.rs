@@ -34,7 +34,7 @@ use wasapi::{
 use crate::model::{load_f32, store_f32};
 use crate::winplan::{
     capture_plan, capture_roots, looks_like_user_cable, process_tree_members, push_pending,
-    CaptureCandidate, ClockBuffer,
+    CaptureCandidate, ClockBuffer, MicTest,
 };
 use crate::{AudioDevice, Snapshot};
 
@@ -101,6 +101,7 @@ struct Shared {
     enroll_elapsed: AtomicU32,
     enroll_peak: AtomicU32,
     warning: Mutex<Option<String>>,
+    mic_test: MicTest,
 }
 
 pub struct Session {
@@ -178,6 +179,7 @@ impl Session {
             enroll_peak: AtomicU32::new(0),
             target_enrollment: Mutex::new(None),
             warning: Mutex::new(None),
+            mic_test: MicTest::new(),
         });
         let running = Arc::new(AtomicBool::new(true));
         let (scan_tx, scan_rx) = mpsc::channel();
@@ -211,6 +213,18 @@ impl Session {
             thread,
             control_thread: Some(control_thread),
         })
+    }
+
+    pub fn arm_mic_test(&self) {
+        self.shared.mic_test.arm();
+    }
+
+    pub fn replay_mic_test(&self) {
+        self.shared.mic_test.replay();
+    }
+
+    pub fn mic_test_state(&self) -> u8 {
+        self.shared.mic_test.state()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -529,22 +543,55 @@ fn clear_restore_state() {
     let _ = std::fs::remove_file(restore_path());
 }
 
-pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
-    use winreg::enums::*;
+fn login_run_key() -> Result<winreg::RegKey, String> {
+    use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = hkcu
         .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
         .map_err(|err| err.to_string())?;
-    let _ = key.delete_value("Keel");
+    Ok(key)
+}
+
+fn read_login_value(key: &winreg::RegKey, name: &str) -> Option<String> {
+    key.get_value::<String, _>(name).ok()
+}
+
+/// Register or remove the login entry. On registers this process's executable.
+/// Off removes both the current name and the older one.
+pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
+    let key = login_run_key()?;
+    let _ = key.delete_value(crate::winplan::LOGIN_NAME_LEGACY);
     if enabled {
         let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        key.set_value("Sidewinder", &exe.display().to_string())
+        let command = crate::winplan::login_launch_command(&exe.display().to_string());
+        key.set_value(crate::winplan::LOGIN_NAME_CURRENT, &command)
             .map_err(|err| err.to_string())?;
     } else {
-        let _ = key.delete_value("Sidewinder");
+        let _ = key.delete_value(crate::winplan::LOGIN_NAME_CURRENT);
     }
     Ok(())
+}
+
+/// Read the login entry, drop the legacy name, and report whether startup is
+/// actually on. Does not create an entry that was not there, and does not
+/// delete a current entry just because the settings file says otherwise.
+pub fn reconcile_login_startup() -> Result<bool, String> {
+    let key = login_run_key()?;
+    let entries = crate::winplan::LoginEntries {
+        current: read_login_value(&key, crate::winplan::LOGIN_NAME_CURRENT),
+        legacy: read_login_value(&key, crate::winplan::LOGIN_NAME_LEGACY),
+    };
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let plan = crate::winplan::reconcile_login(&entries, &exe.display().to_string());
+    if plan.remove_legacy {
+        let _ = key.delete_value(crate::winplan::LOGIN_NAME_LEGACY);
+    }
+    if let Some(command) = plan.install_current {
+        key.set_value(crate::winplan::LOGIN_NAME_CURRENT, &command)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(plan.enabled)
 }
 
 #[derive(Clone, PartialEq)]
@@ -662,9 +709,13 @@ impl ControlState {
             .map(|devices| devices.clone())
             .unwrap_or_default();
         let mic_cable = lock_string(&shared.mic_cable);
-        let mic_cable_available = outputs
-            .iter()
-            .any(|device| device.name == mic_cable && looks_like_user_cable(&device.description));
+        let mic_cable_available = outputs.iter().any(|device| {
+            device.name == mic_cable
+                && (looks_like_user_cable(&device.description)
+                    || looks_like_user_cable(&device.name)
+                    || crate::winplan::is_sidewinder_device(&device.description)
+                    || crate::winplan::is_sidewinder_device(&device.name))
+        });
         Self {
             dsp: shared
                 .dsp
@@ -807,6 +858,8 @@ fn engine(
     let mut held_channel_in = [0.0f32; 4];
     let mut held_channel_post = [0.0f32; 4];
     let mut sidetone_filter = SidetoneFilter::default();
+    let mut virtual_mic = VirtualMicPublisher::open();
+    let mut virtual_cursor = 0u32;
     let mut ambient_hp = Biquad::design(FilterKind::HighPass, 80.0, 0.0, 0.707, 48_000.0);
     let mut ambient_lp = Biquad::design(FilterKind::LowPass, 9_000.0, 0.0, 0.707, 48_000.0);
     let mut ambient_gate = Gate::new(48_000.0);
@@ -1283,17 +1336,17 @@ fn engine(
             }
         }
         let force_ignore_echo = shared.force_ignore_echo.load(Ordering::Relaxed);
-        let monitoring = shared.monitor_mic.load(Ordering::Relaxed);
-        // Raw is a separate, always-on signal. It deliberately ignores the
-        // voice model, gate, compressor, mic mute, and force_ignore_echo.
-        let raw_sidetone = monitoring && shared.sidetone_raw.load(Ordering::Relaxed);
-        let ambient_sidetone = monitoring && shared.sidetone_ambient.load(Ordering::Relaxed);
-        let cleaned_sidetone = monitoring && !raw_sidetone && !ambient_sidetone && !force_ignore_echo;
-        let own_sidetone = monitoring
+        let gain = load_f32(shared.sidetone_volume.load(Ordering::Relaxed));
+        // The slider is the switch. A saved volume above zero is heard even
+        // when the older monitor checkbox was left off.
+        let hear = gain > 0.001;
+        let raw_sidetone = hear && shared.sidetone_raw.load(Ordering::Relaxed);
+        let ambient_sidetone = hear && shared.sidetone_ambient.load(Ordering::Relaxed);
+        let cleaned_sidetone = hear && !raw_sidetone && !ambient_sidetone && !force_ignore_echo;
+        let own_sidetone = hear
             && !control.sidetone_output.is_empty()
             && control.sidetone_output != *playback;
         let sidetone_id: &str = if own_sidetone { control.sidetone_output.as_str() } else { "" };
-        let gain = load_f32(shared.sidetone_volume.load(Ordering::Relaxed));
         buffers.sidetone.fill(0.0);
         buffers.aec_residual.fill(0.0);
         if raw_sidetone {
@@ -1345,7 +1398,7 @@ fn engine(
             }
             limit_samples(&mut buffers.sidetone);
         }
-        if monitoring {
+        if hear {
             if own_sidetone {
                 write_extra(&mut extras, sidetone_id, &buffers.sidetone, &mut buffers.channel_bytes);
             } else {
@@ -1353,7 +1406,10 @@ fn engine(
                 mix_sidetone(&mut buffers.headphones, &buffers.sidetone, 1.0);
             }
         }
-        let side_peak = if monitoring {
+        // The test clip is mixed after sidetone, and only into the headphones.
+        shared.mic_test.service(&buffers.mic_out, &mut buffers.headphones);
+        virtual_cursor = virtual_mic.publish(virtual_cursor, &buffers.mic_out);
+        let side_peak = if hear {
             buffers
                 .sidetone
                 .iter()
@@ -2903,6 +2959,65 @@ fn write_channel_outputs(
 fn add_to_headphones(headphones: &mut [f32], samples: &[f32]) {
     for (headphone, sample) in headphones.iter_mut().zip(samples) {
         *headphone += *sample;
+    }
+}
+
+/// Publishes the cleaned microphone into a named section a signed virtual
+/// microphone driver can read. Creating the section does not create a device.
+struct VirtualMicPublisher {
+    view: *mut u8,
+}
+
+unsafe impl Send for VirtualMicPublisher {}
+
+impl VirtualMicPublisher {
+    fn open() -> Self {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CreateFileMappingW(
+                file: *mut core::ffi::c_void,
+                security: *mut core::ffi::c_void,
+                protect: u32,
+                size_high: u32,
+                size_low: u32,
+                name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn MapViewOfFile(
+                mapping: *mut core::ffi::c_void,
+                access: u32,
+                offset_high: u32,
+                offset_low: u32,
+                bytes: usize,
+            ) -> *mut core::ffi::c_void;
+        }
+        const PAGE_READWRITE: u32 = 0x04;
+        const FILE_MAP_WRITE: u32 = 0x0002;
+        let bytes = crate::winplan::virtual_mic_map_bytes();
+        let name: Vec<u16> = "Local\\Sidewinder.VirtualMic.v1\0".encode_utf16().collect();
+        unsafe {
+            let mapping = CreateFileMappingW(
+                (-1isize) as *mut core::ffi::c_void,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                0,
+                bytes as u32,
+                name.as_ptr(),
+            );
+            if mapping.is_null() {
+                return Self { view: std::ptr::null_mut() };
+            }
+            let view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, bytes);
+            Self { view: view as *mut u8 }
+        }
+    }
+
+    fn publish(&mut self, cursor: u32, samples: &[f32]) -> u32 {
+        if self.view.is_null() {
+            return cursor;
+        }
+        let bytes = crate::winplan::virtual_mic_map_bytes();
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.view, bytes) };
+        crate::winplan::publish_virtual_mic(slice, cursor, samples)
     }
 }
 

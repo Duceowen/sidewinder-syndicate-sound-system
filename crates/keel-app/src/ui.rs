@@ -58,6 +58,9 @@ pub struct KeelApp {
     defaults_applied: bool,
     tray: Option<TrayState>,
     allow_close: bool,
+    /// Started from the login entry. Closing the window hides it instead of quitting.
+    stay_running: bool,
+    sidewinder_bound: bool,
     nav: NavPage,
     tab: usize,
     /// Channel index whose "Add app" dialog is open.
@@ -76,10 +79,18 @@ struct EqEdit { channel: Option<usize> }
 impl KeelApp {
     pub fn new(ctx: &eframe::CreationContext<'_>, _background: bool) -> Self {
         let path = keel_config::config_path();
-        let config = match Config::load_or_default(&path) {
+        let mut config = match Config::load_or_default(&path) {
             Ok(config) => config,
             Err(err) => { log::error!("settings file: {err}"); Config::default() }
         };
+        if let Ok(enabled) = keel_backend::reconcile_login_startup() {
+            if config.start_on_login != enabled {
+                config.start_on_login = enabled;
+                if let Err(err) = config.save(&path) {
+                    log::error!("could not save the login setting: {err}");
+                }
+            }
+        }
         let themes = theme::load_themes();
         let mut i18n = I18n::load();
         if config.locale.is_empty() { i18n.set_locale(""); } else { i18n.set_locale(&config.locale); }
@@ -99,10 +110,9 @@ impl KeelApp {
             snap: Snapshot::default(), preview: [false; 4], themes, i18n,
             eq: None, band: 0, dirty: None, egg_clicks: 0, egg_until: None,
             levels: [0.0; 6], wizard_step: 0, defaults_applied: false, tray,
-            allow_close: false, nav: NavPage::Mixer, tab: 0, add_app: None, add_app_text: String::new(),
+            allow_close: false, stay_running: _background, sidewinder_bound: false, nav: NavPage::Mixer, tab: 0, add_app: None, add_app_text: String::new(),
         };
         theme::apply(&ctx.egui_ctx, &app.colors());
-        let _ = _background;
         app
     }
 
@@ -243,11 +253,16 @@ impl Drop for KeelApp {
 
 impl eframe::App for KeelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if keel_config::take_show_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.poll_boot();
         self.poll_update();
         self.poll_tray(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.config.minimize_on_close && !self.allow_close {
+            if (self.config.minimize_on_close || self.stay_running) && !self.allow_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
@@ -268,7 +283,7 @@ impl eframe::App for KeelApp {
         ctx.request_repaint_after(Duration::from_millis(33));
 
         egui::SidePanel::left("nav")
-            .exact_width(48.0)
+            .exact_width(168.0)
             .resizable(false)
             .frame(Frame::new().fill(colors.bg).inner_margin(egui::Margin::symmetric(0, 12)))
             .show(ctx, |ui| { self.left_rail(ui, &colors); });
@@ -292,11 +307,11 @@ impl eframe::App for KeelApp {
 
 impl KeelApp {
     fn left_rail(&mut self, ui: &mut Ui, colors: &Colors) {
-        ui.vertical_centered(|ui| {
+            ui.vertical(|ui| {
             ui.add_space(8.0);
             let (logo_rect, logo_resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
             ui.painter().circle_stroke(logo_rect.center(), 10.0, Stroke::new(1.5_f32, colors.text));
-            ui.painter().text(logo_rect.center(), egui::Align2::CENTER_CENTER, "K", egui::FontId::proportional(12.0), colors.text);
+            ui.painter().text(logo_rect.center(), egui::Align2::CENTER_CENTER, "S", egui::FontId::proportional(12.0), colors.text);
             if logo_resp.clicked() {
                 self.nav = NavPage::Mixer;
                 self.tab = 0;
@@ -309,20 +324,28 @@ impl KeelApp {
                 }
             }
             ui.add_space(22.0);
-            let navs = [(NavPage::Mixer, 0usize), (NavPage::Eq, 1), (NavPage::Routing, 2), (NavPage::Settings, 3), (NavPage::Diagnostics, 4)];
-            for (page, kind) in navs {
+            let navs = [
+                (NavPage::Mixer, 0usize, "nav.mixer"),
+                (NavPage::Eq, 1, "nav.equalizer"),
+                (NavPage::Routing, 2, "nav.routing"),
+                (NavPage::Settings, 3, "nav.settings"),
+                (NavPage::Diagnostics, 4, "nav.diagnostics"),
+            ];
+            for (page, kind, key) in navs {
                 let selected = self.nav == page;
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(48.0, 40.0), Sense::click());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(140.0), 40.0), Sense::click());
                 if selected {
-                    ui.painter().rect_filled(Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 2.0, rect.bottom())), CornerRadius::ZERO, colors.accent);
+                    ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(255, 255, 255, 14));
+                    ui.painter().rect_filled(Rect::from_min_max(rect.left_top(), Pos2::new(rect.left() + 3.0, rect.bottom())), CornerRadius::ZERO, colors.accent);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::from_rgba_unmultiplied(255, 255, 255, 8));
                 }
                 let c = if selected { colors.text } else { colors.text_muted };
-                draw_nav_icon(ui.painter(), rect.center(), kind, c);
-                if resp.hovered() && !selected {
-                    ui.painter().rect_filled(rect.shrink2(Vec2::new(6.0,4.0)), CornerRadius::same(6), Color32::from_rgba_unmultiplied(255,255,255,8));
-                }
+                let icon_at = Pos2::new(rect.left() + 22.0, rect.center().y);
+                draw_nav_icon(ui.painter(), icon_at, kind, c);
+                ui.painter().text(Pos2::new(rect.left() + 40.0, rect.center().y), egui::Align2::LEFT_CENTER, self.t(key), egui::FontId::proportional(14.0), c);
                 if resp.clicked() { self.nav = page; }
-                ui.add_space(6.0);
+                ui.add_space(4.0);
             }
         });
     }
@@ -474,16 +497,9 @@ impl KeelApp {
                     if ui.add(Slider::new(&mut vol, 0.0..=max).text("Volume")).changed() { self.config.mic.volume = vol; self.push(); }
                     let mut muted = self.config.mic.muted;
                     if ui.checkbox(&mut muted, "Muted").changed() { self.config.mic.muted = muted; self.push(); }
-                    let mut monitor = self.config.monitor_mic;
-                    if ui.checkbox(&mut monitor, self.t("mic.monitor")).on_hover_text(self.t("mic.monitor.hint")).changed() { self.config.monitor_mic = monitor; self.push(); }
-                    ui.horizontal(|ui| { ui.label(self.t("mic.sidetone")).on_hover_text(self.t("mic.sidetone.hint")); let mut side = self.config.sidetone_volume; if ui.add(Slider::new(&mut side, 0.0..=1.0)).on_hover_text(self.t("mic.sidetone.hint")).changed() { self.config.sidetone_volume = side; self.push(); } });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Sidetone source");
-                        let mut source = self.config.sidetone_source;
-                        if ui.selectable_value(&mut source, SidetoneSource::Raw, "Raw (diagnostic)").clicked() { self.config.sidetone_source = source; self.push(); }
-                        if ui.selectable_value(&mut source, SidetoneSource::Ambient, "Ambient (echo-cancelled)").clicked() { self.config.sidetone_source = source; self.push(); }
-                        if ui.selectable_value(&mut source, SidetoneSource::Cleaned, "Cleaned (Discord feed)").clicked() { self.config.sidetone_source = source; self.push(); }
-                    });
+                    self.hear_myself(ui, colors);
+                    self.mic_test_controls(ui, colors);
+                    self.virtual_mic_note(ui, colors);
                     if self.config.sidetone_source == SidetoneSource::Ambient {
                         ui.horizontal(|ui| {
                             ui.label("Bubble tightness");
@@ -557,15 +573,13 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                 if changed { self.config.master_volume = vol; self.push(); }
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
-                    ui.horizontal(|ui| {
-                        let muted = self.config.master_muted;
-                        if ghost_toggle_button(ui, colors, "M", muted, colors.danger).clicked() {
-                            self.config.master_muted = !muted;
-                            self.push();
-                        }
-                        ui.add_space(6.0);
-                        if ghost_toggle_button(ui, colors, "EQ", false, accent).clicked() { self.eq = Some(EqEdit { channel: Some(0) }); }
-                    });
+                    let muted = self.config.master_muted;
+                    if ghost_toggle_button(ui, colors, &self.t("strip.mute"), muted, colors.danger).clicked() {
+                        self.config.master_muted = !muted;
+                        self.push();
+                    }
+                    ui.add_space(6.0);
+                    if ghost_toggle_button(ui, colors, &self.t("strip.equalizer"), false, accent).clicked() { self.eq = Some(EqEdit { channel: Some(0) }); }
                 });
                 ui.add_space(12.0);
                 let rect = ui.available_rect_before_wrap();
@@ -598,14 +612,10 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                 if changed { self.config.mic.volume = vol; self.push(); }
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
-                    ui.horizontal(|ui| {
-                        let muted = self.config.mic.muted;
-                        if ghost_toggle_button(ui, colors, "M", muted, colors.danger).clicked() { self.config.mic.muted = !muted; self.push(); }
-                        ui.add_space(6.0);
-                        if ghost_toggle_button(ui, colors, "EQ", self.eq.map(|e| e.channel.is_none()).unwrap_or(false), accent).clicked() { self.eq = Some(EqEdit { channel: None }); }
-                        ui.add_space(6.0);
-                        if ghost_toggle_button(ui, colors, "MON", self.config.monitor_mic, accent).on_hover_text(self.t("mic.monitor")).clicked() { self.config.monitor_mic = !self.config.monitor_mic; self.push(); }
-                    });
+                    let muted = self.config.mic.muted;
+                    if ghost_toggle_button(ui, colors, &self.t("strip.mute"), muted, colors.danger).clicked() { self.config.mic.muted = !muted; self.push(); }
+                    ui.add_space(6.0);
+                    if ghost_toggle_button(ui, colors, &self.t("strip.equalizer"), self.eq.map(|e| e.channel.is_none()).unwrap_or(false), accent).clicked() { self.eq = Some(EqEdit { channel: None }); }
                 });
                 ui.add_space(12.0);
                 let rect = ui.available_rect_before_wrap();
@@ -639,20 +649,17 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                 if changed { self.config.channels[index].volume = vol; self.push(); }
                 ui.add_space(10.0);
                 ui.vertical_centered(|ui| {
-                    ui.horizontal(|ui| {
-                        let muted = self.config.channels[index].muted;
-                        if ghost_toggle_button(ui, colors, "M", muted, colors.danger).clicked() { self.config.channels[index].muted = !muted; self.push(); }
-                        ui.add_space(6.0);
-                        if ghost_toggle_button(ui, colors, "EQ", self.eq.map(|e| e.channel == Some(index)).unwrap_or(false), accent).clicked() { self.eq = Some(EqEdit { channel: Some(index) }); self.band = 0; }
-                    });
+                    let muted = self.config.channels[index].muted;
+                    if ghost_toggle_button(ui, colors, &self.t("strip.mute"), muted, colors.danger).clicked() { self.config.channels[index].muted = !muted; self.push(); }
+                    ui.add_space(6.0);
+                    if ghost_toggle_button(ui, colors, &self.t("strip.equalizer"), self.eq.map(|e| e.channel == Some(index)).unwrap_or(false), accent).clicked() { self.eq = Some(EqEdit { channel: Some(index) }); self.band = 0; }
                 });
                 if index == 0 || index >= 2 {
                     ui.add_space(4.0);
                     ui.vertical_centered(|ui| {
-                        ui.horizontal(|ui| {
                             if index == 0 {
                                 let on = self.config.channels[0].auto_level;
-                                if ghost_toggle_button(ui, colors, "AL", on, accent)
+                                if ghost_toggle_button(ui, colors, &self.t("strip.auto"), on, accent)
                                     .on_hover_text(self.t("game.auto_level.hint"))
                                     .clicked()
                                 {
@@ -661,7 +668,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                                 }
                             } else {
                                 let on = self.config.channels[index].background_mode;
-                                if ghost_toggle_button(ui, colors, "BG", on, accent)
+                                if ghost_toggle_button(ui, colors, &self.t("strip.background"), on, accent)
                                     .on_hover_text(self.t("channel.background.hint"))
                                     .clicked()
                                 {
@@ -674,7 +681,6 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                                     self.push();
                                 }
                             }
-                        });
                     });
                 }
                 ui.add_space(12.0);
@@ -729,7 +735,9 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                 if let Some(preset) = keel_config::eq_presets().into_iter().find(|p| preset_key(p.name) == picked) { settings = preset.eq; changed = true; }
             }
         });
+        ui.label(RichText::new(self.t("eq.curve")).size(12.0).color(colors.text_muted));
         eq_plot(ui, &mut settings, &mut self.band, colors, &mut changed);
+        ui.label(RichText::new(self.t("eq.band")).size(12.0).color(colors.text_muted));
         let band = &mut settings.bands[self.band.min(settings.bands.len().saturating_sub(1))];
         ui.horizontal(|ui| {
             let mut enabled = band.enabled; if ui.checkbox(&mut enabled, self.t("eq.enable")).changed() { band.enabled = enabled; changed = true; }
@@ -955,6 +963,63 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         for app in apps { ui.horizontal(|ui| { ui.label(&app.label); let key = app.match_key.clone(); let label = app.label.clone(); let response = ui.dnd_drag_source(egui::Id::new(("aside", &key)), key.clone(), |ui| { ui.label(self.t("apps.drag")); }).response; response.context_menu(|ui| { for target in targets() { if ui.button(self.target_label(target)).clicked() { self.move_app(&key, &label, target); ui.close(); } } }); }); }
     }
 
+    fn hear_myself(&mut self, ui: &mut Ui, colors: &Colors) {
+        let mut side = self.config.sidetone_volume;
+        if ui.add(Slider::new(&mut side, 0.0..=1.0).text(self.t("mic.sidetone"))).on_hover_text(self.t("mic.sidetone.hint")).changed() {
+            self.config.sidetone_volume = side;
+            self.config.monitor_mic = side > 0.001;
+            if side > 0.001 {
+                self.config.sidetone_source = SidetoneSource::Cleaned;
+            }
+            self.push();
+        }
+        ui.label(RichText::new(self.t("mic.sidetone.hint")).size(12.0).color(colors.text_muted));
+    }
+
+    fn mic_test_controls(&mut self, ui: &mut Ui, colors: &Colors) {
+        let state = self.session.as_ref().map(|session| session.mic_test_state()).unwrap_or(0);
+        let label = match state {
+            1 => self.t("mic.test.recording"),
+            2 => self.t("mic.test.playing"),
+            _ => self.t("mic.test"),
+        };
+        if ui.add_sized(Vec2::new(240.0, 36.0), egui::Button::new(RichText::new(label).size(15.0))).clicked() {
+            if let Some(session) = &self.session {
+                if state == 2 {
+                    session.replay_mic_test();
+                } else {
+                    session.arm_mic_test();
+                }
+            }
+        }
+        ui.label(RichText::new(self.t("mic.test.hint")).size(12.0).color(colors.text_muted));
+    }
+
+    fn virtual_mic_note(&self, ui: &mut Ui, colors: &Colors) {
+        #[cfg(windows)]
+        {
+            let ready = self.snap.outputs.iter().any(|device| {
+                keel_backend::looks_like_user_cable(&device.description)
+                    || keel_backend::looks_like_user_cable(&device.name)
+            });
+            let chosen = !self.config.windows_mic_cable.is_empty()
+                && self.snap.outputs.iter().any(|device| device.name == self.config.windows_mic_cable);
+            let (text, color) = if chosen {
+                (self.t("mic.cable.ready"), colors.ok)
+            } else if ready {
+                (self.t("mic.cable.pick"), colors.warning)
+            } else {
+                (self.t("mic.driver.blocked"), colors.warning)
+            };
+            ui.add_space(6.0);
+            ui.label(RichText::new(text).size(13.0).color(color));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (ui, colors);
+        }
+    }
+
     fn mic_panel(&mut self, ui: &mut Ui, colors: &Colors) {
         Frame::new().fill(colors.bg_elevated).corner_radius(CornerRadius::same(12)).inner_margin(10.0).show(ui, |ui| {
             ui.horizontal(|ui| { ui.label(RichText::new(self.t("mic.title")).strong().color(colors.mic)); meter(ui, self.levels[4], colors.mic, colors); if ui.button(self.t("eq")).clicked() { self.eq = Some(EqEdit { channel: None }); } });
@@ -962,6 +1027,12 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
             ui.horizontal(|ui| { ui.label(self.t("mic.type")); let mut kind = self.config.mic.mic_type; let selected = self.t(kind.label_key()); egui::ComboBox::from_id_salt("mic-type").selected_text(selected).show_ui(ui, |ui| { for choice in MicType::all() { ui.selectable_value(&mut kind, choice, self.t(choice.label_key())); } }); if kind != self.config.mic.mic_type { self.config.mic.mic_type = kind; self.push(); } });
             let mut mode = self.config.mic.voice.mode;
             ui.horizontal_wrapped(|ui| { for choice in VoiceMode::all() { if ui.selectable_value(&mut mode, choice, self.t(choice.label_key())).clicked() { self.config.mic.voice.mode = mode; self.push(); } } });
+            ui.label(RichText::new(self.t(self.config.mic.voice.mode.hint_key())).size(11.0).color(colors.text_muted));
+            ui.add_space(8.0);
+            self.mic_test_controls(ui, colors);
+            ui.add_space(6.0);
+            self.hear_myself(ui, colors);
+            self.virtual_mic_note(ui, colors);
             if self.config.mic.voice.mode == VoiceMode::Target {
                 ui.horizontal(|ui| {
                     let enrolled = !self.config.mic.voice_profile.is_empty();
@@ -987,7 +1058,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                     };
                     ui.label(RichText::new(status).size(12.0).color(colors.text_muted));
                 });
-                ui.label(RichText::new("My voice keeps only speech matching your enrolled voice. It adds about 0.8 seconds of delay. Your profile stays on this computer.").size(11.0).color(colors.text_muted));
+                ui.label(RichText::new(self.t("mic.hint.target")).size(11.0).color(colors.text_muted));
             }
             ui.horizontal(|ui| { ui.label(self.t("mic.strength")); let mut strength = self.config.mic.voice.strength; if ui.add(Slider::new(&mut strength, 0.0..=1.0)).changed() { self.config.mic.voice.strength = strength; self.push(); } });
             ui.horizontal(|ui| { ui.label(self.t("mic.input_gain")).on_hover_text(self.t("mic.input_gain.hint")); let mut boost = self.config.mic.input_gain_db; if ui.add(Slider::new(&mut boost, 0.0..=30.0).suffix(" dB")).on_hover_text(self.t("mic.input_gain.hint")).changed() { self.config.mic.input_gain_db = boost; self.push(); } });
@@ -1014,6 +1085,17 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                     self.push();
                 }
             }
+            if index == 1 {
+                let mut clean = self.config.channels[1].cleanup.enabled;
+                if ui.checkbox(&mut clean, self.t("chat.cleanup")).on_hover_text(self.t("chat.cleanup.hint")).changed() {
+                    if clean {
+                        self.config.channels[1].cleanup = keel_config::IncomingCleanupConfig::chat();
+                    } else {
+                        self.config.channels[1].cleanup.enabled = false;
+                    }
+                    self.push();
+                }
+            }
             if index >= 2 {
                 let mut background = self.config.channels[index].background_mode;
                 if ui.checkbox(&mut background, self.t("channel.background")).on_hover_text(self.t("channel.background.hint")).changed() {
@@ -1030,11 +1112,18 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
             ui.horizontal(|ui| { ui.label(self.t("output")); self.device_combo(ui, true); });
             ui.label(RichText::new(self.t("sink.hint")).size(13.0).color(colors.text_muted));
             self.sink_combo(ui, "silent-sink");
+            let mut login = self.config.start_on_login;
+            if ui.checkbox(&mut login, self.t("login")).on_hover_text(self.t("login.hint")).changed() {
+                match keel_backend::set_start_on_login(login) {
+                    Ok(()) => { self.config.start_on_login = login; self.push(); }
+                    Err(err) => self.error = Some(err),
+                }
+            }
+            ui.label(RichText::new(self.t("login.hint")).size(12.0).color(colors.text_muted));
             let mut stream = self.config.stream_mix; if ui.checkbox(&mut stream, self.t("stream.on")).changed() { self.config.stream_mix = stream; self.push(); }
             let mut apply = self.config.apply_balance_to_stream; if ui.checkbox(&mut apply, self.t("stream.balance")).changed() { self.config.apply_balance_to_stream = apply; self.push(); }
             let mut route = self.config.route_unassigned_to_game; if ui.checkbox(&mut route, self.t("route.unassigned")).changed() { self.config.route_unassigned_to_game = route; self.push(); }
             let mut allow_over = self.config.allow_volume_over_100; if ui.checkbox(&mut allow_over, self.t("volume.over100")).changed() { self.config.allow_volume_over_100 = allow_over; if !allow_over { self.config.master_volume = self.config.master_volume.min(1.0); self.config.mic.volume = self.config.mic.volume.min(1.0); for c in &mut self.config.channels { c.volume = c.volume.min(1.0); } } self.push(); }
-            let mut login = self.config.start_on_login; if ui.checkbox(&mut login, self.t("login")).changed() { match keel_backend::set_start_on_login(login) { Ok(()) => { self.config.start_on_login = login; self.push(); } Err(err) => self.error = Some(err), } }
             let mut minimize = self.config.minimize_on_close; if ui.checkbox(&mut minimize, self.t("settings.close_to_tray")).changed() { self.config.minimize_on_close = minimize; self.push(); }
             ui.add_space(6.0);
             ui.label(RichText::new("Updates").size(13.0).strong().color(colors.text_muted));
@@ -1070,6 +1159,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         if ui.button(self.t(if make_default { "windows.default.on" } else { "windows.default" })).clicked() { self.config.windows_make_default = !make_default; if self.config.windows_make_default { self.config.output_chosen = true; } self.push(); }
         ui.label(RichText::new(self.t("windows.default.hint")).size(12.0).color(colors.text_muted));
         self.endpoint_combo(ui, "windows-mic", &self.t("windows.mic_cable"), &self.t("windows.mic_cable.none"), false);
+        self.virtual_mic_note(ui, colors);
     }
 
     #[cfg(windows)]
@@ -1213,7 +1303,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         let mut choice = current.clone();
         ui.radio_value(&mut choice, "app".to_string(), self.t("mic.who.app").replace("{app}", &app_name));
         ui.radio_value(&mut choice, "keel".to_string(), self.t("mic.who.keel"));
-        if choice != current { self.config.set_mic_cleaner(&app.match_key, &app_name, &choice); if choice == "keel" && self.config.mic.voice.mode == keel_dsp::VoiceMode::Off { self.config.mic.voice.mode = keel_dsp::VoiceMode::Light; self.config.mic.compressor = keel_dsp::CompressorParams::clean(); self.config.mic.highpass = true; } self.push(); }
+        if choice != current { self.config.set_mic_cleaner(&app.match_key, &app_name, &choice); if choice == "keel" && self.config.mic.voice.mode == keel_dsp::VoiceMode::Off { self.config.mic.voice.mode = keel_dsp::VoiceMode::Smooth; self.config.mic.voice.strength = self.config.mic.voice.strength.clamp(0.7, 1.0); self.config.mic.compressor = keel_dsp::CompressorParams { threshold_db: -18.0, ratio: 1.6, attack_ms: 20.0, release_ms: 240.0, makeup_db: 1.0, knee_db: 10.0, ..keel_dsp::CompressorParams::clean() }; self.config.mic.highpass = true; } self.push(); }
         if choice == "keel" { let steps = self.t(mic_steps_key(&app.match_key)); ui.label(RichText::new(steps.clone()).size(13.0).color(colors.text)); ui.horizontal(|ui| { if ui.button(self.t("mic.copy")).clicked() { ui.ctx().copy_text(steps); } }); let status = self.mic_check_line(app); ui.label(RichText::new(status.1).color(if status.0 { colors.ok } else { colors.warning })); }
     }
 
@@ -1239,7 +1329,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                     EnrollStage::Intro => {
                         ui.label(RichText::new("Guided voice enrollment").size(16.0).strong());
                         ui.add_space(6.0);
-                        ui.label("My voice keeps only speech that matches your enrolled voice. It is useful in noisy rooms, but it adds about 0.8 seconds of delay to Discord.");
+                        ui.label(self.t("mic.hint.target"));
                         ui.add_space(4.0);
                         ui.label("The voice model runs only while this mode is selected. The voice profile is stored on this computer and is never uploaded.");
                         ui.add_space(4.0);
@@ -1359,6 +1449,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
     fn apply_device_defaults(&mut self) {
         if self.defaults_applied || self.snap.outputs.is_empty() { return; }
         self.prefer_game_headphones();
+        self.adopt_sidewinder_devices();
         // Never auto-select a silent sink. That legacy path mutes apps and
         // made browser/game audio disappear when process loopback supplied
         // silence. The person must choose a sink explicitly now.
@@ -1377,6 +1468,36 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         }
         let changed = self.snap.saved_console != self.config.saved_console || self.snap.saved_multimedia != self.config.saved_multimedia || self.snap.saved_comms_playback != self.config.saved_comms_playback || self.snap.saved_comms_capture != self.config.saved_comms_capture;
         if changed && (!self.snap.saved_console.is_empty() || !self.snap.saved_multimedia.is_empty()) { self.config.saved_console = self.snap.saved_console.clone(); self.config.saved_multimedia = self.snap.saved_multimedia.clone(); self.config.saved_comms_playback = self.snap.saved_comms_playback.clone(); self.config.saved_comms_capture = self.snap.saved_comms_capture.clone(); self.dirty = Some(Instant::now()); }
+    }
+
+    fn adopt_sidewinder_devices(&mut self) {
+        if self.sidewinder_bound || self.snap.outputs.is_empty() {
+            return;
+        }
+        self.sidewinder_bound = true;
+        let mut changed = false;
+        for (index, device) in self.snap.outputs.iter().enumerate() {
+            let _ = index;
+            if let Some(channel) = keel_backend::sidewinder_channel(&device.description)
+                .or_else(|| keel_backend::sidewinder_channel(&device.name))
+            {
+                if self.config.channels[channel].output_device.is_empty() {
+                    self.config.channels[channel].output_device = device.name.clone();
+                    changed = true;
+                }
+            }
+            if self.config.windows_mic_cable.is_empty()
+                && (keel_backend::is_sidewinder_microphone(&device.description)
+                    || keel_backend::is_sidewinder_microphone(&device.name))
+                && keel_backend::sidewinder_channel(&device.description).is_none()
+            {
+                self.config.windows_mic_cable = device.name.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.push();
+        }
     }
 
     fn prefer_game_headphones(&mut self) {
@@ -1532,13 +1653,17 @@ fn app_label_from_key(key: &str) -> String {
 }
 
 fn ghost_toggle_button(ui: &mut Ui, colors: &Colors, label: &str, active: bool, active_color: Color32) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 24.0), Sense::click());
+    let font = egui::FontId::proportional(13.0);
+    let fg_guess = if active { active_color } else { colors.text_muted };
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg_guess);
+    let width = (galley.size().x + 22.0).max(96.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
     let bg = if active { active_color.gamma_multiply(0.18) } else { Color32::TRANSPARENT };
     let stroke = if active { Stroke::new(1.0_f32, active_color.gamma_multiply(0.55)) } else { Stroke::new(1.0_f32, colors.hairline.gamma_multiply(0.6)) };
     let fg = if active { active_color } else { colors.text_muted };
     ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
     ui.painter().rect_stroke(rect, CornerRadius::same(6), stroke, egui::StrokeKind::Inside);
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(10.5), fg);
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(13.0), fg);
     if resp.hovered() && !active {
         ui.painter().rect_filled(rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(255,255,255,8));
     }
@@ -1709,17 +1834,18 @@ fn eq_plot(ui: &mut Ui, settings: &mut keel_dsp::EqSettings, selected: &mut usiz
         pts.push(Pos2::new(freq_to_x(freq, rect), db_to_y(db, rect)));
     }
     if pts.len() >= 2 { ui.painter().add(egui::Shape::line(pts, Stroke::new(2.0_f32, colors.accent))); }
-    for (index, band) in settings.bands.iter().enumerate() {
-        if !band.enabled { continue; }
-        let pos = Pos2::new(freq_to_x(band.frequency_hz, rect), db_to_y(band.gain_db, rect));
+    for index in 0..settings.bands.len() {
+        let Some((freq, shown)) = band_dot(settings, index) else { continue; };
+        let pos = Pos2::new(freq_to_x(freq, rect), db_to_y(shown, rect));
         let c = if index == *selected { colors.accent } else { colors.text_muted };
-        ui.painter().circle_filled(pos, if index == *selected { 6.0 } else { 4.0 }, c);
+        ui.painter().circle_filled(pos, if index == *selected { 7.0 } else { 5.0 }, c);
     }
     if let Some(pointer) = response.interact_pointer_pos() {
         let mut best = *selected;
         let mut best_d = f32::MAX;
-        for (index, band) in settings.bands.iter().enumerate() {
-            let pos = Pos2::new(freq_to_x(band.frequency_hz, rect), db_to_y(band.gain_db, rect));
+        for index in 0..settings.bands.len() {
+            let Some((freq, shown)) = band_dot(settings, index) else { continue; };
+            let pos = Pos2::new(freq_to_x(freq, rect), db_to_y(shown, rect));
             let d = pos.distance(pointer);
             if d < best_d { best_d = d; best = index; }
         }
@@ -1731,6 +1857,19 @@ fn eq_plot(ui: &mut Ui, settings: &mut keel_dsp::EqSettings, selected: &mut usiz
             *changed = true;
         }
     }
+}
+
+fn band_dot(settings: &keel_dsp::EqSettings, index: usize) -> Option<(f32, f32)> {
+    let band = settings.bands.get(index)?;
+    if !band.enabled {
+        return None;
+    }
+    let db = if settings.enabled {
+        response_db(settings, band.frequency_hz, SAMPLE_RATE)
+    } else {
+        0.0
+    };
+    Some((band.frequency_hz, db))
 }
 
 fn freq_to_x(freq: f32, rect: Rect) -> f32 {

@@ -27,11 +27,14 @@ mod unsupported;
 mod windows;
 
 pub use model::{AudioDevice, HostOptions, Snapshot};
-pub use winplan::{looks_like_user_cable, suggest_silent_sink};
+pub use winplan::{
+    is_sidewinder_device, is_sidewinder_microphone, looks_like_user_cable, sidewinder_channel,
+    suggest_silent_sink, MicTest,
+};
 
 #[cfg(target_os = "linux")]
-pub use linux::{set_start_on_login, Session};
+pub use linux::{reconcile_login_startup, set_start_on_login, Session};
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-pub use unsupported::{set_start_on_login, Session};
+pub use unsupported::{reconcile_login_startup, set_start_on_login, Session};
 #[cfg(target_os = "windows")]
-pub use windows::{set_start_on_login, Session};
+pub use windows::{reconcile_login_startup, set_start_on_login, Session};

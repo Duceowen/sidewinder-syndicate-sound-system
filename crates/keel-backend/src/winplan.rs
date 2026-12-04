@@ -8,7 +8,9 @@
 //! how a device id is wrapped for the per-app endpoint API, and which
 //! installed devices look like a cable the user added themselves.
 
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use keel_config::Pin;
 use rtrb::{Consumer, Producer};
@@ -124,8 +126,9 @@ impl ClockBuffer {
             } else {
                 delta as f64 / CLOCK_TARGET_FRAMES as f64
             };
-            let wanted = (1.0 + (error * CLOCK_DRIFT_GAIN).clamp(-CLOCK_MAX_DRIFT, CLOCK_MAX_DRIFT))
-                .clamp(1.0 - CLOCK_MAX_DRIFT, 1.0 + CLOCK_MAX_DRIFT);
+            let wanted = (1.0
+                + (error * CLOCK_DRIFT_GAIN).clamp(-CLOCK_MAX_DRIFT, CLOCK_MAX_DRIFT))
+            .clamp(1.0 - CLOCK_MAX_DRIFT, 1.0 + CLOCK_MAX_DRIFT);
             self.ratio = (self.ratio + (wanted - self.ratio) * CLOCK_DRIFT_GAIN)
                 .clamp(1.0 - CLOCK_MAX_DRIFT, 1.0 + CLOCK_MAX_DRIFT);
         } else {
@@ -428,6 +431,243 @@ pub fn wrap_render_device_id(mmdevice_id: &str) -> String {
 
 /// A device the user installed, which can hide the untreated copy of a program.
 ///
+/// Run-key / autostart name written by the current program.
+pub const LOGIN_NAME_CURRENT: &str = "Sidewinder";
+
+/// Older installs wrote this name. It is removed whenever startup is reconciled.
+pub const LOGIN_NAME_LEGACY: &str = "Keel";
+
+/// What the login entry currently says, before we touch it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoginEntries {
+    pub current: Option<String>,
+    pub legacy: Option<String>,
+}
+
+/// How to make the login entry and the checkbox tell the same story.
+///
+/// The saved checkbox follows what is already registered. An empty registry
+/// is not filled in, and a registered entry is not deleted, just because the
+/// settings file disagrees. The legacy name is always removed. If it was the
+/// only entry, the current executable is registered so login does not stop
+/// launching the program. An entry that already launches this same executable
+/// without `--background` is rewritten so login does not open a window that
+/// quitting would close.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginReconcile {
+    pub enabled: bool,
+    pub remove_legacy: bool,
+    /// Command line to write under [`LOGIN_NAME_CURRENT`], when the legacy
+    /// name was the only reason startup was on.
+    pub install_current: Option<String>,
+}
+
+pub fn reconcile_login(entries: &LoginEntries, current_exe: &str) -> LoginReconcile {
+    let enabled = entries
+        .current
+        .as_ref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || entries
+            .legacy
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
+    let bare = entries
+        .current
+        .as_ref()
+        .is_none_or(|value| value.trim().is_empty());
+    let legacy_only = bare
+        && entries
+            .legacy
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
+    let refresh_background = entries
+        .current
+        .as_ref()
+        .is_some_and(|value| launches_this_exe(value, current_exe) && !value.contains("--background"));
+    let install_current = if legacy_only || refresh_background {
+        Some(login_launch_command(current_exe))
+    } else {
+        None
+    };
+    LoginReconcile {
+        enabled,
+        remove_legacy: entries
+            .legacy
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        install_current,
+    }
+}
+
+/// A Run-key command. Paths with spaces are quoted so Windows can launch them.
+pub fn quote_login_command(exe: &str) -> String {
+    let exe = exe.trim().trim_matches('"');
+    if exe.contains(' ') || exe.contains('\t') {
+        format!("\"{exe}\"")
+    } else {
+        exe.to_string()
+    }
+}
+
+/// Login starts the program without a window. A later launch brings that
+/// window forward. The program keeps running if the hidden window is closed.
+pub fn login_launch_command(exe: &str) -> String {
+    format!("{} --background", quote_login_command(exe))
+}
+
+fn launches_this_exe(command: &str, exe: &str) -> bool {
+    let command = command.trim().trim_matches('"').trim_end_matches(" --background").trim().trim_matches('"');
+    let exe = exe.trim().trim_matches('"');
+    command == exe
+}
+
+pub const SIDEWINDER_CHANNELS: [&str; 4] = [
+    "Sidewinder Game",
+    "Sidewinder Chat",
+    "Sidewinder Media",
+    "Sidewinder Aux",
+];
+
+pub const SIDEWINDER_MICROPHONE: &str = "Sidewinder Microphone";
+
+/// Playback device for one of our channels, if `name` is one.
+pub fn sidewinder_channel(name: &str) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    if !lower.contains("sidewinder") {
+        return None;
+    }
+    SIDEWINDER_CHANNELS
+        .iter()
+        .position(|label| lower.contains(&label.to_ascii_lowercase()))
+}
+
+/// Capture or playback side of our virtual microphone.
+pub fn is_sidewinder_microphone(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains(&SIDEWINDER_MICROPHONE.to_ascii_lowercase())
+}
+
+pub fn is_sidewinder_device(name: &str) -> bool {
+    sidewinder_channel(name).is_some() || is_sidewinder_microphone(name)
+}
+
+/// Shared-memory layout a future virtual-microphone driver reads.
+/// The app publishes the cleaned microphone here. Nothing in user mode can
+/// turn this into a device Discord can select.
+pub const VIRTUAL_MIC_MAGIC: u32 = 0x5357_5641;
+pub const VIRTUAL_MIC_VERSION: u32 = 1;
+pub const VIRTUAL_MIC_CAPACITY: usize = 48_000 * 2;
+
+pub fn virtual_mic_map_bytes() -> usize {
+    16 + VIRTUAL_MIC_CAPACITY * 4
+}
+
+/// Append interleaved f32 samples to the ring. Returns the new write index.
+pub fn publish_virtual_mic(bytes: &mut [u8], write_sample: u32, interleaved: &[f32]) -> u32 {
+    if bytes.len() < virtual_mic_map_bytes() {
+        return write_sample;
+    }
+    bytes[0..4].copy_from_slice(&VIRTUAL_MIC_MAGIC.to_le_bytes());
+    bytes[4..8].copy_from_slice(&VIRTUAL_MIC_VERSION.to_le_bytes());
+    bytes[12..16].copy_from_slice(&(VIRTUAL_MIC_CAPACITY as u32).to_le_bytes());
+    let mut cursor = write_sample as usize % VIRTUAL_MIC_CAPACITY;
+    let samples = &mut bytes[16..];
+    for sample in interleaved {
+        let start = cursor * 4;
+        samples[start..start + 4].copy_from_slice(&sample.to_le_bytes());
+        cursor = (cursor + 1) % VIRTUAL_MIC_CAPACITY;
+    }
+    let next = cursor as u32;
+    bytes[8..12].copy_from_slice(&next.to_le_bytes());
+    next
+}
+
+/// Two seconds of stereo microphone audio for the test button.
+pub const MIC_TEST_SAMPLES: usize = 48_000 * 2 * 2;
+
+/// Records the processed microphone, then plays that clip into the headphones.
+///
+/// The audio thread is the only one that touches `samples`, and only while
+/// `state` is recording or playing. The window only reads `state` and flips it
+/// with `arm` or `replay`. No lock.
+pub struct MicTest {
+    state: AtomicU8,
+    pos: AtomicU32,
+    filled: AtomicBool,
+    samples: UnsafeCell<Box<[f32]>>,
+}
+
+unsafe impl Sync for MicTest {}
+
+impl MicTest {
+    pub const IDLE: u8 = 0;
+    pub const RECORDING: u8 = 1;
+    pub const PLAYING: u8 = 2;
+
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::IDLE),
+            pos: AtomicU32::new(0),
+            filled: AtomicBool::new(false),
+            samples: UnsafeCell::new(vec![0.0; MIC_TEST_SAMPLES].into_boxed_slice()),
+        }
+    }
+
+    pub fn state(&self) -> u8 {
+        self.state.load(Ordering::Relaxed)
+    }
+
+    /// Start a new recording. Playback of the previous clip stops.
+    pub fn arm(&self) {
+        self.pos.store(0, Ordering::Relaxed);
+        self.filled.store(false, Ordering::Relaxed);
+        self.state.store(Self::RECORDING, Ordering::Release);
+    }
+
+    /// Play the last clip again. Does nothing until a recording has finished.
+    pub fn replay(&self) {
+        if !self.filled.load(Ordering::Acquire) {
+            return;
+        }
+        self.pos.store(0, Ordering::Relaxed);
+        self.state.store(Self::PLAYING, Ordering::Release);
+    }
+
+    /// Mix one block. `mic` is the processed microphone. Playback is added only
+    /// to `headphones`, never back into the microphone.
+    pub fn service(&self, mic: &[f32], headphones: &mut [f32]) {
+        let state = self.state.load(Ordering::Acquire);
+        if state == Self::RECORDING {
+            let pos = self.pos.load(Ordering::Relaxed) as usize;
+            let buf = unsafe { &mut *self.samples.get() };
+            let room = buf.len().saturating_sub(pos);
+            let n = mic.len().min(room);
+            buf[pos..pos + n].copy_from_slice(&mic[..n]);
+            let next = pos + n;
+            self.pos.store(next as u32, Ordering::Relaxed);
+            if next >= buf.len() {
+                self.filled.store(true, Ordering::Release);
+                self.pos.store(0, Ordering::Relaxed);
+                self.state.store(Self::PLAYING, Ordering::Release);
+            }
+        } else if state == Self::PLAYING {
+            let pos = self.pos.load(Ordering::Relaxed) as usize;
+            let buf = unsafe { &*self.samples.get() };
+            let room = buf.len().saturating_sub(pos);
+            let n = headphones.len().min(room);
+            for i in 0..n {
+                let sample = headphones[i] + buf[pos + i] * 0.8;
+                headphones[i] = sample.clamp(-1.0, 1.0);
+            }
+            let next = pos + n;
+            self.pos.store(next as u32, Ordering::Relaxed);
+            if next >= buf.len() {
+                self.state.store(Self::IDLE, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// This only recognises names. It does not download or bundle anything.
 pub fn looks_like_user_cable(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -493,6 +733,21 @@ mod tests {
         assert!(!looks_like_user_cable("Streaming Speakers"));
         assert!(!looks_like_user_cable("Something Virtual Audio Device"));
         assert!(!looks_like_user_cable("Headphones (Realtek)"));
+        assert_eq!(
+            sidewinder_channel("Speakers (Sidewinder Game)"),
+            Some(0)
+        );
+        assert_eq!(sidewinder_channel("Sidewinder Chat"), Some(1));
+        assert!(is_sidewinder_microphone(
+            "Microphone (Sidewinder Microphone)"
+        ));
+        assert!(sidewinder_channel("Microphone (Streaming Microphone)").is_none());
+        assert!(!is_sidewinder_microphone("Streaming Microphone"));
+        let mut map = vec![0u8; virtual_mic_map_bytes()];
+        let next = publish_virtual_mic(&mut map, 0, &[0.5, -0.25]);
+        assert_eq!(next, 2);
+        assert_eq!(u32::from_le_bytes(map[0..4].try_into().unwrap()), VIRTUAL_MIC_MAGIC);
+        assert_eq!(u32::from_le_bytes(map[8..12].try_into().unwrap()), 2);
     }
 
     #[test]
@@ -574,8 +829,7 @@ mod tests {
         let (mut producer, consumer) = RingBuffer::new(CLOCK_REPRIME_FRAMES * 2 + 8);
         prime(&mut producer, 0.5, 0.25);
         let mut clock = ClockBuffer::new(consumer, true);
-        let mut output =
-            vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 4) * 2];
+        let mut output = vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 4) * 2];
         let written = clock.read(&mut output);
         assert!(written > 0);
         // first frame is the valid sample
@@ -591,8 +845,7 @@ mod tests {
         let (mut producer, consumer) = RingBuffer::new(CLOCK_REPRIME_FRAMES * 2 + 8);
         prime(&mut producer, 0.5, 0.25);
         let mut clock = ClockBuffer::new(consumer, true);
-        let mut output =
-            vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 2) * 2];
+        let mut output = vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 2) * 2];
         let written = clock.read(&mut output);
         assert!(written > 0);
         assert_eq!(clock.take_underruns(), 1);
@@ -631,8 +884,7 @@ mod tests {
         }
         let mut clock = ClockBuffer::new(consumer, false);
         // Drain past the prime and the fade so only the odd sample is left.
-        let mut output =
-            vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 8) * 2];
+        let mut output = vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 8) * 2];
         let written = clock.read(&mut output);
         assert!(written >= CLOCK_REPRIME_FRAMES);
 
@@ -753,5 +1005,99 @@ mod tests {
         assert_eq!(pending.len(), 4_799);
         assert_eq!(pending.front(), Some(&4.0));
         assert_eq!(pending.back(), Some(&4_802.0));
+    }
+
+    #[test]
+    fn login_checkbox_follows_a_registered_entry_and_drops_the_old_name() {
+        let exe = r"C:\Users\someone\AppData\Local\Programs\Sidewinder\Sidewinder.exe";
+        let none = reconcile_login(&LoginEntries::default(), exe);
+        assert!(!none.enabled);
+        assert!(!none.remove_legacy);
+        assert!(none.install_current.is_none());
+
+        let current_only = reconcile_login(
+            &LoginEntries {
+                current: Some(exe.into()),
+                legacy: None,
+            },
+            exe,
+        );
+        assert!(current_only.enabled);
+        assert!(!current_only.remove_legacy);
+        assert_eq!(
+            current_only.install_current.as_deref(),
+            Some(format!("{exe} --background").as_str())
+        );
+        let already = reconcile_login(
+            &LoginEntries {
+                current: Some(format!("{exe} --background")),
+                legacy: None,
+            },
+            exe,
+        );
+        assert!(already.install_current.is_none());
+
+        let legacy_only = reconcile_login(
+            &LoginEntries {
+                current: None,
+                legacy: Some(
+                    r"C:\pinokio\api\sidewinder-syndicate-sound-system\app\Sidewinder.exe".into(),
+                ),
+            },
+            exe,
+        );
+        assert!(legacy_only.enabled);
+        assert!(legacy_only.remove_legacy);
+        assert_eq!(
+            legacy_only.install_current.as_deref(),
+            Some(format!("{exe} --background").as_str())
+        );
+
+        let both = reconcile_login(
+            &LoginEntries {
+                current: Some(exe.into()),
+                legacy: Some("old".into()),
+            },
+            r"C:\somewhere\else.exe",
+        );
+        assert!(both.enabled);
+        assert!(both.remove_legacy);
+        assert!(both.install_current.is_none());
+    }
+
+    #[test]
+    fn mic_test_records_then_plays_into_the_headphones_only() {
+        let test = MicTest::new();
+        assert_eq!(test.state(), MicTest::IDLE);
+        test.replay();
+        assert_eq!(test.state(), MicTest::IDLE);
+        test.arm();
+        assert_eq!(test.state(), MicTest::RECORDING);
+        let chunk = vec![0.25f32; 256];
+        let mut phones = vec![0.1f32; 256];
+        let mut fed = 0usize;
+        while test.state() == MicTest::RECORDING {
+            let before = phones[0];
+            test.service(&chunk, &mut phones);
+            assert_eq!(phones[0], before, "recording must not play into the headphones");
+            fed += chunk.len();
+            assert!(fed < MIC_TEST_SAMPLES + chunk.len());
+        }
+        assert_eq!(test.state(), MicTest::PLAYING);
+        phones.fill(0.0);
+        test.service(&chunk, &mut phones);
+        assert!((phones[0] - 0.2).abs() < 1.0e-5, "playback level {}", phones[0]);
+    }
+
+    #[test]
+    fn login_command_quotes_a_path_with_spaces() {
+        assert_eq!(
+            quote_login_command(r"C:\Program Files\Sidewinder\Sidewinder.exe"),
+            r#""C:\Program Files\Sidewinder\Sidewinder.exe""#
+        );
+        assert_eq!(
+            quote_login_command(r"C:\Users\someone\Sidewinder.exe"),
+            r"C:\Users\someone\Sidewinder.exe"
+        );
     }
 }
