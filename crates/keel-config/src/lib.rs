@@ -1336,6 +1336,24 @@ pub fn request_existing_window() {
     }
 }
 
+/// Block until another launch asks this copy to come to the front, or until
+/// `timeout_ms` passes. Used while the window is hidden, when the UI thread
+/// is not painting and so cannot poll [`take_show_request`].
+#[cfg(windows)]
+pub fn wait_show_request(timeout_ms: u32) -> bool {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
+    }
+    const WAIT_OBJECT_0: u32 = 0;
+    let handle = SHOW_EVENT.load(std::sync::atomic::Ordering::Relaxed);
+    if handle == 0 {
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(timeout_ms.min(250))));
+        return false;
+    }
+    unsafe { WaitForSingleObject(handle as *mut core::ffi::c_void, timeout_ms) == WAIT_OBJECT_0 }
+}
+
 /// True once, when another launch asked this copy to come to the front.
 pub fn take_show_request() -> bool {
     #[cfg(windows)]

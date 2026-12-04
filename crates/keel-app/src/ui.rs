@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 static TRAY_QUIT: AtomicBool = AtomicBool::new(false);
+/// Set when the native window was shown from outside a frame. The next frame
+/// tells egui the window is visible, so it does not stay hidden in its own state.
+#[cfg(windows)]
+static SHOW_PENDING: AtomicBool = AtomicBool::new(false);
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -161,11 +165,7 @@ impl KeelApp {
     }
 
     fn poll_tray(&mut self, ctx: &egui::Context) {
-        let _ = &self.tray;
-        if TRAY_QUIT.swap(false, Ordering::Relaxed) {
-            self.allow_close = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        let _ = (&self.tray, ctx);
     }
 
     fn poll_target_enrollment(&mut self) {
@@ -251,7 +251,13 @@ impl Drop for KeelApp {
 
 impl eframe::App for KeelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if keel_config::take_show_request() {
+        // Quit is checked before a show. Showing a hidden window is what lets
+        // this frame run at all; the quit flag then closes it.
+        let quit = TRAY_QUIT.swap(false, Ordering::Relaxed);
+        if quit {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if show_was_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -2020,27 +2026,190 @@ fn init_tray(ctx: egui::Context) -> Option<TrayState> {
     let ctx_click = ctx.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if matches!(event, TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }) {
-            ctx_click.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx_click.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx_click.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx_click.request_repaint();
+            // Show the Win32 window here. A hidden window does not get
+            // WM_PAINT, so a viewport command queued for the next frame never runs.
+            ask_window_to_show(&ctx_click);
         }
     }));
+    let ctx_menu = ctx.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == show_id {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.request_repaint();
+            ask_window_to_show(&ctx_menu);
         } else if event.id == quit_id {
             TRAY_QUIT.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
+            // The close is applied on a frame. The window has to be visible
+            // before Windows will deliver the paint that runs that frame.
+            reveal_app_window();
+            ctx_menu.request_repaint();
         }
     }));
+    start_show_watcher(ctx);
     Some(TrayState { _tray: tray })
+}
+
+#[cfg(windows)]
+fn ask_window_to_show(ctx: &egui::Context) {
+    reveal_app_window();
+    SHOW_PENDING.store(true, Ordering::Release);
+    ctx.request_repaint();
+}
+
+#[cfg(windows)]
+fn start_show_watcher(ctx: egui::Context) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    thread::spawn(move || {
+        loop {
+            if keel_config::wait_show_request(250) {
+                reveal_app_window();
+                SHOW_PENDING.store(true, Ordering::Release);
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+/// A top-level window that belongs to this program, not the tray icon's helper.
+fn window_is_sidewinder(class_name: &str, title: &str) -> bool {
+    title.contains("Sidewinder Syndicate Sound System") && class_name != "tray_icon_app"
+}
+
+#[cfg(windows)]
+fn reveal_app_window() -> bool {
+    let Some(hwnd) = find_app_window() else {
+        return false;
+    };
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, command: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut core::ffi::c_void) -> i32;
+        fn BringWindowToTop(hwnd: *mut core::ffi::c_void) -> i32;
+        fn keybd_event(key: u8, scan: u8, flags: u32, extra: usize);
+    }
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const VK_MENU: u8 = 0x12;
+    const KEYEVENTF_KEYUP: u32 = 2;
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        ShowWindow(hwnd, SW_SHOW);
+        // SetForegroundWindow is ignored unless this process is already in
+        // front. A momentary Alt press is the documented way to be allowed.
+        keybd_event(VK_MENU, 0, 0, 0);
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+    }
+    true
+}
+
+#[cfg(windows)]
+fn find_app_window() -> Option<*mut core::ffi::c_void> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
+    }
+    static CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let cached = CACHED.load(Ordering::Acquire) as *mut core::ffi::c_void;
+    if !cached.is_null() && unsafe { IsWindow(cached) } != 0 {
+        return Some(cached);
+    }
+    let found = enum_app_window()?;
+    CACHED.store(found as usize, Ordering::Release);
+    Some(found)
+}
+
+#[cfg(windows)]
+fn enum_app_window() -> Option<*mut core::ffi::c_void> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(*mut core::ffi::c_void, isize) -> i32,
+            param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, process: *mut u32) -> u32;
+        fn GetClassNameW(hwnd: *mut core::ffi::c_void, buffer: *mut u16, max: i32) -> i32;
+        fn GetWindowTextW(hwnd: *mut core::ffi::c_void, buffer: *mut u16, max: i32) -> i32;
+    }
+    struct Search {
+        pid: u32,
+        found: *mut core::ffi::c_void,
+    }
+    unsafe extern "system" fn each(hwnd: *mut core::ffi::c_void, param: isize) -> i32 {
+        unsafe {
+            let search = &mut *(param as *mut Search);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != search.pid {
+                return 1;
+            }
+            let mut class_buf = [0u16; 64];
+            let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            let class_name = if class_len > 0 {
+                String::from_utf16_lossy(&class_buf[..class_len as usize])
+            } else {
+                String::new()
+            };
+            let mut title_buf = [0u16; 256];
+            let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let title = if title_len > 0 {
+                String::from_utf16_lossy(&title_buf[..title_len as usize])
+            } else {
+                String::new()
+            };
+            if window_is_sidewinder(&class_name, &title) {
+                search.found = hwnd;
+                return 0;
+            }
+            1
+        }
+    }
+    let mut search = Search {
+        pid: std::process::id(),
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(each, &mut search as *mut Search as isize);
+    }
+    if search.found.is_null() {
+        None
+    } else {
+        Some(search.found)
+    }
+}
+
+fn show_was_requested() -> bool {
+    #[cfg(windows)]
+    {
+        SHOW_PENDING.swap(false, Ordering::AcqRel) || keel_config::take_show_request()
+    }
+    #[cfg(not(windows))]
+    {
+        keel_config::take_show_request()
+    }
 }
 #[cfg(not(windows))]
 fn init_tray(_ctx: egui::Context) -> Option<TrayState> { None }
+#[cfg(test)]
+mod show_tests {
+    use super::window_is_sidewinder;
+
+    #[test]
+    fn the_main_window_is_recognised_and_the_tray_helper_is_not() {
+        assert!(window_is_sidewinder(
+            "Window Class",
+            "Sidewinder Syndicate Sound System"
+        ));
+        assert!(!window_is_sidewinder(
+            "tray_icon_app",
+            "Sidewinder Syndicate Sound System"
+        ));
+        assert!(!window_is_sidewinder("Window Class", "Something else"));
+    }
+}
+
 #[cfg(windows)]
 fn tray_icon_icon() -> Option<tray_icon::Icon> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/keel.png")).ok()?;
