@@ -1,20 +1,22 @@
 # Windows audio
 
-Sidewinder on Linux creates its own speakers and a microphone. Windows will not let an ordinary program do that. This note is what the program does today, and what is still waiting on a driver Microsoft has signed.
+Sidewinder on Linux creates its own speakers and a microphone. On Windows the cleaned microphone goes out through the standard VB-CABLE, and call apps are heard through the Chat channel. Game, Media, and Aux stay on the existing per-program capture.
 
 The Windows code has been cross-compiled for `x86_64-pc-windows-msvc` and it compiles in CI. It has not been run on a Windows machine from this repository. Where a behavior depends on a particular Windows build, the text says so.
 
 ## What ships today
 
-The mixer is user mode. The virtual devices are specified, and the installer refuses to load anything Microsoft has not signed. A signed driver is not in the tree yet. See `driver/windows/README.md`.
+The mixer is user mode. The virtual microphone is the standard VB-CABLE from VB-Audio, installed by the Sidewinder installer when it is missing. The package is fetched unmodified from VB-Audio and is not stored in this repository. VB-CABLE A+B and C+D are not used. The installer does not turn on test signing and does not change Secure Boot. VB-Audio's setup needs an administrator approval, and Windows must be restarted before CABLE Output appears. If VB-CABLE is already installed, it is left alone.
 
 1. Capture each program Sidewinder is managing with per-process loopback.
 2. Run the same mixer as Linux (volume, equalizer, balance, microphone chain).
 3. Play the headphone mix to the real headset the user picked.
-4. When Sidewinder Game, Chat, Media, Aux, or Sidewinder Microphone are present, empty channel outputs and an empty virtual-microphone setting are filled with them.
-5. Until those devices exist, a virtual cable the user installed themselves still works. Sidewinder does not download a cable and does not include one in the zip.
+4. Play the cleaned microphone into CABLE Input when that playback device is present and the virtual-microphone setting is empty. Discord then selects CABLE Output.
+5. Hear Discord and the other call apps on the Chat channel. Their own playback is muted so it is not also heard raw. Their output device is not changed.
 
-A stock PC therefore has no Sidewinder microphone for Discord to select. The program does not ask anyone to turn on test signing or to turn off Secure Boot.
+The origin of VB-CABLE: www.vb-cable.com
+
+VB-CABLE is a donationware, all participations are welcome.
 
 ## What works in this tree
 
@@ -40,9 +42,9 @@ That is the default on Windows when no virtual cable is installed: Sidewinder pi
 
 `keel.exe` is a Windows GUI program. Starting it does not open a console, and Sidewinder does not launch child processes. The log stays in `%LOCALAPPDATA%\Keel\logs\keel.log`. `keel.exe --console` allocates a console for debugging.
 
-A call app's notification and push-to-talk sounds are often a second session, sometimes on a different device, and often only a few dozen milliseconds long. Sidewinder watches every process of a call app, not only the one with a session on the default output, and it does not mute those sessions. Chat does not fade in, so that short sound is not ramped away. A new session from a captured process is logged as `new session from …`.
+A call app's notification and push-to-talk sounds are often a second session, sometimes on a different device, and often only a few dozen milliseconds long. Sidewinder watches every process of a call app, not only the one with a session on the default output. Chat does not fade in, so that short sound is not ramped away. A new session from a captured process is logged as `new session from …`.
 
-Call apps (Discord, Teams, TeamSpeak, Zoom, Slack, Mumble, and the others in that list) are captured but not moved. Their own output, microphone, and noise suppression stay as the app set them. The Chat section asks who cleans the microphone for each of those apps. The recommended answer leaves the app's processing on. Choosing Sidewinder's chain turns on the cleaned microphone and shows the steps for that app. Sidewinder does not write the app's settings and does not drive its window. The only check it can make is which capture device that process has opened, and it shows a green line when that device is the one the cleaned mic is playing into.
+Call apps (Discord, Teams, TeamSpeak, Zoom, Slack, Mumble, and the others in that list) are captured on the Chat channel. Their Windows session is muted only after that capture is actually audible, and the mute is undone if the capture then goes silent while the app is still producing sound. A mute that also silences the loopback is not left in place, so opening Sidewinder does not cut the call off. Their output device, microphone choice, and noise suppression are not written. The mute is undone when Sidewinder exits. The Chat section asks who cleans the microphone for each of those apps. The recommended answer leaves the app's processing on. Choosing Sidewinder's chain turns on the cleaned microphone and shows the steps for that app. Sidewinder does not drive the app's window. The only check it can make is which capture device that process has opened, and it shows a green line when that device is the one the cleaned mic is playing into. Game, Media, and Aux are not muted unless the separate "hide each app's own playback" switch is on.
 
 **Set as Windows default** is the only control that changes Windows' own playback or communications devices. Playback (console and multimedia) is pointed at the silent sink, not at the headphones. Communications devices change only because that button was used. Quitting puts the previous devices back.
 
@@ -71,7 +73,7 @@ The class is undocumented. A Windows update can move the slot or the id. The fai
 
 A cable is useful exactly because it is an endpoint we did not have to sign. The window lists every render device. A name that looks like a cable gets a banner so the user knows which combos to set. Detection is a name check only. Nothing is downloaded.
 
-**VB-CABLE (VB-Audio).** Closed freeware. The publisher's terms are a personal-use donation license, not a free-software license, and they do not allow us to bundle the driver in a GPL program. A user may install it themselves. Sidewinder will see the device and can use it. We do not ship the installer, the driver, or a download link that pulls it in at build time.
+**VB-CABLE (VB-Audio).** Donationware. The standard package may be distributed unmodified with another product. The Windows installer fetches that zip from `download.vb-audio.com` when the cable is not already installed, checks the setup program's signature, and runs it. The files are not committed here. A+B and C+D are not fetched. The origin of VB-CABLE: www.vb-cable.com. VB-CABLE is a donationware, all participations are welcome.
 
 **Virtual Audio Driver (VirtualDrivers / MikeTheTech).** The source is MIT. MIT covers that source. It does not cover a binary somebody else signed, and building it ourselves still means a WHCP submission (see the last section). We do not vendor the source and we do not redistribute a third-party signed build.
 
@@ -99,7 +101,7 @@ A microphone other programs can select is a capture endpoint. Creating one is a 
 
 While Sidewinder is running it publishes the cleaned microphone in a shared section named `Local\Sidewinder.VirtualMic.v1`. That is the feed a signed driver would play out of Sidewinder Microphone. The section itself is not a device Discord can select.
 
-Until that driver is installed, "Virtual microphone" in the window opens a render stream to a device you already have and writes the cleaned microphone there. You then select that device's recording side in the other program. A cable you installed exposes that pair. With the setting left empty, the meter still moves and no other program can hear the cleaned mic. A streaming device that happens to be named like a microphone is not treated as this cable.
+"Virtual microphone" opens a render stream to CABLE Input and writes the cleaned microphone there. Discord selects CABLE Output. Hear myself and the microphone test are mixed into the headphones only, not into that stream. With the setting left empty and no VB-CABLE present, the meter still moves and no other program can hear the cleaned mic. A streaming device that happens to be named like a microphone is not treated as this cable.
 
 ## Latency, CPU, anti-cheat
 
@@ -109,9 +111,9 @@ Until that driver is installed, "Virtual microphone" in the window opens a rende
 
 **Anti-cheat.** The user-mode mixer does not inject, does not hook a game, and does not load a kernel driver. The session list and the mute are the same APIs as the volume mixer. Process loopback is the same API family as OBS. The per-app endpoint call is undocumented but it is a per-process setting, not code in the game. A game can still object to its output device being changed. A kernel audio driver is a sharper conversation with anti-cheat than process loopback, which is one reason the unsigned path is not used as a shortcut.
 
-## Our own virtual devices
+## A driver of our own is not the Windows microphone
 
-The product decision is to ship Sidewinder Game, Sidewinder Chat, Sidewinder Media, Sidewinder Aux, and Sidewinder Microphone, the same roles Linux already exposes. The installer is `driver/windows/install.ps1`. It runs only when a catalog Microsoft signed is next to an INF. It does not enable test signing.
+The Windows microphone is VB-CABLE. Game, Chat, Media, and Aux on Windows stay on per-program capture. They are not separate Windows playback devices. `driver/windows/install.ps1` is not the installer people run, and it still refuses an unsigned driver. It does not enable test signing.
 
 A kernel audio driver on a normal PC has to be signed by Microsoft. User-mode signing does not make it load. The audio class extension that creates endpoints is a kernel driver. Microsoft's sample virtual-audio driver is under the Microsoft Public License, which is not compatible with GPL-3.0-or-later, so that sample is not copied into this repository.
 
@@ -135,6 +137,6 @@ Read that as: an attestation-only driver may load while a machine is still in au
 
 The lab kit's audio tests were written for hardware. A software-only cable may not have a clean playlist. That is an unknown.
 
-Paying for an extended-validation certificate is not the plan for the person using Sidewinder. The free route is an open-source signing program that already holds that certificate and submits the driver for Microsoft attestation. The program that offers this is not taking new applications (it reports a backlog) and it asks for months of public project history before it will sign. SignPath Foundation's free signing does not produce a kernel driver Windows will load. Until one of those routes actually returns a signed catalog, `install.ps1` exits without changing the PC, and Discord has no Sidewinder microphone.
+Paying for an extended-validation certificate is not how the microphone ships. Discord hears the cleaned mic through VB-CABLE.
 
-`keel-engine` already names the channels and does the mixing. The driver only has to create the endpoints and read `Local\Sidewinder.VirtualMic.v1` for the microphone. The mixer and the settings file stay. The settings folder remains `%APPDATA%\Keel` and the log remains `keel.log` so existing installs keep working. The program people launch is still the same binary.
+`keel-engine` already names the channels and does the mixing. The settings folder remains `%APPDATA%\Keel` and the log remains `keel.log` so existing installs keep working. The program people launch is still the same binary.

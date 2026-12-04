@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 static TRAY_QUIT: AtomicBool = AtomicBool::new(false);
+/// Set when the native window was shown from outside a frame. The next frame
+/// tells egui the window is visible, so it does not stay hidden in its own state.
+#[cfg(windows)]
+static SHOW_PENDING: AtomicBool = AtomicBool::new(false);
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,8 +62,6 @@ pub struct KeelApp {
     defaults_applied: bool,
     tray: Option<TrayState>,
     allow_close: bool,
-    /// Started from the login entry. Closing the window hides it instead of quitting.
-    stay_running: bool,
     sidewinder_bound: bool,
     nav: NavPage,
     tab: usize,
@@ -110,7 +112,7 @@ impl KeelApp {
             snap: Snapshot::default(), preview: [false; 4], themes, i18n,
             eq: None, band: 0, dirty: None, egg_clicks: 0, egg_until: None,
             levels: [0.0; 6], wizard_step: 0, defaults_applied: false, tray,
-            allow_close: false, stay_running: _background, sidewinder_bound: false, nav: NavPage::Mixer, tab: 0, add_app: None, add_app_text: String::new(),
+            allow_close: false, sidewinder_bound: false, nav: NavPage::Mixer, tab: 0, add_app: None, add_app_text: String::new(),
         };
         theme::apply(&ctx.egui_ctx, &app.colors());
         app
@@ -163,11 +165,7 @@ impl KeelApp {
     }
 
     fn poll_tray(&mut self, ctx: &egui::Context) {
-        let _ = &self.tray;
-        if TRAY_QUIT.swap(false, Ordering::Relaxed) {
-            self.allow_close = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
+        let _ = (&self.tray, ctx);
     }
 
     fn poll_target_enrollment(&mut self) {
@@ -253,7 +251,17 @@ impl Drop for KeelApp {
 
 impl eframe::App for KeelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if keel_config::take_show_request() {
+        // Quit is checked before a show. Showing a hidden window is what lets
+        // this frame run at all; the quit flag then closes it.
+        let quit = TRAY_QUIT.load(Ordering::Acquire);
+        if quit {
+            self.allow_close = true;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.allow_close {
+            TRAY_QUIT.store(false, Ordering::Release);
+        } else if quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if show_was_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -262,8 +270,11 @@ impl eframe::App for KeelApp {
         self.poll_update();
         self.poll_tray(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if (self.config.minimize_on_close || self.stay_running) && !self.allow_close {
+            // X used to quit on a normal launch. It now hides the window and
+            // leaves the audio running, with no taskbar button. Quit exits.
+            if !self.allow_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
@@ -500,6 +511,7 @@ impl KeelApp {
                     self.hear_myself(ui, colors);
                     self.mic_test_controls(ui, colors);
                     self.virtual_mic_note(ui, colors);
+                    self.vb_credit(ui, colors);
                     if self.config.sidetone_source == SidetoneSource::Ambient {
                         ui.horizontal(|ui| {
                             ui.label("Bubble tightness");
@@ -995,21 +1007,30 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         ui.label(RichText::new(self.t("mic.test.hint")).size(12.0).color(colors.text_muted));
     }
 
-    fn virtual_mic_note(&self, ui: &mut Ui, colors: &Colors) {
+    fn virtual_mic_note(&mut self, ui: &mut Ui, colors: &Colors) {
         #[cfg(windows)]
         {
-            let ready = self.snap.outputs.iter().any(|device| {
-                keel_backend::looks_like_user_cable(&device.description)
-                    || keel_backend::looks_like_user_cable(&device.name)
+            let standard = self.snap.outputs.iter().any(|device| {
+                keel_backend::is_standard_vb_cable_playback(&device.description)
+                    || keel_backend::is_standard_vb_cable_playback(&device.name)
             });
-            let chosen = !self.config.windows_mic_cable.is_empty()
-                && self.snap.outputs.iter().any(|device| device.name == self.config.windows_mic_cable);
-            let (text, color) = if chosen {
+            let chosen = self
+                .snap
+                .outputs
+                .iter()
+                .find(|device| device.name == self.config.windows_mic_cable);
+            let chosen_standard = chosen.is_some_and(|device| {
+                keel_backend::is_standard_vb_cable_playback(&device.description)
+                    || keel_backend::is_standard_vb_cable_playback(&device.name)
+            });
+            let (text, color) = if chosen_standard {
                 (self.t("mic.cable.ready"), colors.ok)
-            } else if ready {
+            } else if chosen.is_some() {
+                (self.t("mic.cable.other"), colors.ok)
+            } else if standard {
                 (self.t("mic.cable.pick"), colors.warning)
             } else {
-                (self.t("mic.driver.blocked"), colors.warning)
+                (self.t("mic.cable.missing"), colors.warning)
             };
             ui.add_space(6.0);
             ui.label(RichText::new(text).size(13.0).color(color));
@@ -1017,6 +1038,22 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         #[cfg(not(windows))]
         {
             let _ = (ui, colors);
+        }
+    }
+
+    fn vb_credit(&mut self, ui: &mut Ui, colors: &Colors) {
+        ui.add_space(4.0);
+        ui.label(RichText::new(self.t("credit.vb.origin")).size(12.0).color(colors.text_muted));
+        ui.label(RichText::new(self.t("credit.vb.donation")).size(12.0).color(colors.text_muted));
+        #[cfg(windows)]
+        if ui.link(self.t("credit.vb.link")).clicked() {
+            if let Err(err) = crate::update::open_url("https://vb-cable.com") {
+                self.error = Some(err);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            ui.label(RichText::new(self.t("credit.vb.link")).size(12.0).color(colors.text_muted));
         }
     }
 
@@ -1033,6 +1070,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
             ui.add_space(6.0);
             self.hear_myself(ui, colors);
             self.virtual_mic_note(ui, colors);
+            self.vb_credit(ui, colors);
             if self.config.mic.voice.mode == VoiceMode::Target {
                 ui.horizontal(|ui| {
                     let enrolled = !self.config.mic.voice_profile.is_empty();
@@ -1086,6 +1124,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                 }
             }
             if index == 1 {
+                ui.label(RichText::new(self.t("chat.once")).size(12.0).color(colors.text_muted));
                 let mut clean = self.config.channels[1].cleanup.enabled;
                 if ui.checkbox(&mut clean, self.t("chat.cleanup")).on_hover_text(self.t("chat.cleanup.hint")).changed() {
                     if clean {
@@ -1124,7 +1163,12 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
             let mut apply = self.config.apply_balance_to_stream; if ui.checkbox(&mut apply, self.t("stream.balance")).changed() { self.config.apply_balance_to_stream = apply; self.push(); }
             let mut route = self.config.route_unassigned_to_game; if ui.checkbox(&mut route, self.t("route.unassigned")).changed() { self.config.route_unassigned_to_game = route; self.push(); }
             let mut allow_over = self.config.allow_volume_over_100; if ui.checkbox(&mut allow_over, self.t("volume.over100")).changed() { self.config.allow_volume_over_100 = allow_over; if !allow_over { self.config.master_volume = self.config.master_volume.min(1.0); self.config.mic.volume = self.config.mic.volume.min(1.0); for c in &mut self.config.channels { c.volume = c.volume.min(1.0); } } self.push(); }
-            let mut minimize = self.config.minimize_on_close; if ui.checkbox(&mut minimize, self.t("settings.close_to_tray")).changed() { self.config.minimize_on_close = minimize; self.push(); }
+            ui.label(RichText::new(self.t("settings.close_to_tray")).size(13.0).color(colors.text));
+            ui.label(RichText::new(self.t("settings.close_to_tray.hint")).size(12.0).color(colors.text_muted));
+            if ui.button(self.t("settings.quit")).clicked() {
+                self.allow_close = true;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             ui.add_space(6.0);
             ui.label(RichText::new("Updates").size(13.0).strong().color(colors.text_muted));
             if self.update_rx.is_none() && ui.button("Check for updates").clicked() {
@@ -1160,17 +1204,36 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         ui.label(RichText::new(self.t("windows.default.hint")).size(12.0).color(colors.text_muted));
         self.endpoint_combo(ui, "windows-mic", &self.t("windows.mic_cable"), &self.t("windows.mic_cable.none"), false);
         self.virtual_mic_note(ui, colors);
+        ui.label(RichText::new(self.t("credit.vb.title")).size(13.0).strong().color(colors.text));
+        self.vb_credit(ui, colors);
     }
 
     #[cfg(windows)]
     fn endpoint_combo(&mut self, ui: &mut Ui, salt: &str, label: &str, none: &str, park: bool) {
-        let devices = if park { self.snap.outputs.clone() } else { self.snap.outputs.iter().filter(|d| keel_backend::looks_like_user_cable(&d.description)).cloned().collect() };
+        let chosen_cable = self.config.windows_mic_cable.clone();
+        let devices: Vec<_> = if park {
+            self.snap.outputs.clone()
+        } else {
+            self.snap.outputs.iter().filter(|d| {
+                keel_backend::is_standard_vb_cable_playback(&d.description)
+                    || keel_backend::is_standard_vb_cable_playback(&d.name)
+                    || d.name == chosen_cable
+            }).cloned().collect()
+        };
         let configured = if park { self.config.windows_park_device.clone() } else { self.config.windows_mic_cable.clone() };
         let current = if devices.iter().any(|d| d.name == configured) { configured.clone() } else { String::new() };
         let shown = devices.iter().find(|d| d.name == current).map(|d| d.description.clone()).unwrap_or_else(|| none.to_string());
         let mut choice = current;
         ui.horizontal(|ui| { ui.label(label); egui::ComboBox::from_id_salt(salt).selected_text(shown).show_ui(ui, |ui| { ui.selectable_value(&mut choice, String::new(), none); for d in &devices { ui.selectable_value(&mut choice, d.name.clone(), d.description.clone()); } }); });
-        if choice != configured { if park { self.config.windows_park_device = choice; } else { self.config.windows_mic_cable = choice; } self.push(); }
+        if choice != configured {
+            if park {
+                self.config.windows_park_device = choice;
+            } else {
+                self.config.windows_mic_cable = choice;
+                self.config.windows_mic_cable_chosen = true;
+            }
+            self.push();
+        }
     }
 
     fn device_combo(&mut self, ui: &mut Ui, output: bool) {
@@ -1450,6 +1513,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         if self.defaults_applied || self.snap.outputs.is_empty() { return; }
         self.prefer_game_headphones();
         self.adopt_sidewinder_devices();
+        self.adopt_vb_cable();
         // Never auto-select a silent sink. That legacy path mutes apps and
         // made browser/game audio disappear when process loopback supplied
         // silence. The person must choose a sink explicitly now.
@@ -1486,16 +1550,24 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                     changed = true;
                 }
             }
-            if self.config.windows_mic_cable.is_empty()
-                && (keel_backend::is_sidewinder_microphone(&device.description)
-                    || keel_backend::is_sidewinder_microphone(&device.name))
-                && keel_backend::sidewinder_channel(&device.description).is_none()
-            {
-                self.config.windows_mic_cable = device.name.clone();
-                changed = true;
-            }
         }
         if changed {
+            self.push();
+        }
+    }
+
+    fn adopt_vb_cable(&mut self) {
+        if self.config.windows_mic_cable_chosen || !self.config.windows_mic_cable.is_empty() {
+            return;
+        }
+        let pairs: Vec<(&str, &str)> = self
+            .snap
+            .outputs
+            .iter()
+            .map(|device| (device.name.as_str(), device.description.as_str()))
+            .collect();
+        if let Some(id) = keel_backend::preferred_vb_cable_playback(&pairs) {
+            self.config.windows_mic_cable = id;
             self.push();
         }
     }
@@ -1941,36 +2013,229 @@ fn voice_output_id(outputs: &[keel_backend::AudioDevice], headphones: &str) -> S
 fn init_tray(ctx: egui::Context) -> Option<TrayState> {
     use tray_icon::{menu::{Menu, MenuEvent, MenuItem}, TrayIconBuilder, TrayIconEvent};
     let menu = Menu::new();
-    let show = MenuItem::new("Show Sidewinder", true, None);
-    let quit = MenuItem::new("Quit Sidewinder", true, None);
+    let show = MenuItem::new("Open", true, None);
+    let quit = MenuItem::new("Quit", true, None);
     let show_id = show.id().clone();
     let quit_id = quit.id().clone();
     let _ = menu.append(&show);
     let _ = menu.append(&quit);
     let icon = tray_icon_icon()?;
-    let tray = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Keel").with_icon(icon).build().ok()?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("Sidewinder")
+        .with_icon(icon)
+        .build()
+        .ok()?;
     let ctx_click = ctx.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
         if matches!(event, TrayIconEvent::Click { .. } | TrayIconEvent::DoubleClick { .. }) {
-            ctx_click.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx_click.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx_click.request_repaint();
+            // Show the Win32 window here. A hidden window does not get
+            // WM_PAINT, so a viewport command queued for the next frame never runs.
+            ask_window_to_show(&ctx_click);
         }
     }));
+    let ctx_menu = ctx.clone();
     MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
         if event.id == show_id {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-            ctx.request_repaint();
+            ask_window_to_show(&ctx_menu);
         } else if event.id == quit_id {
-            TRAY_QUIT.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
+            quit_from_tray(&ctx_menu);
         }
     }));
+    start_show_watcher(ctx);
     Some(TrayState { _tray: tray })
+}
+
+#[cfg(windows)]
+fn quit_from_tray(ctx: &egui::Context) {
+    TRAY_QUIT.store(true, Ordering::Release);
+    reveal_app_window();
+    if let Some(hwnd) = find_app_window() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PostMessageW(hwnd: *mut core::ffi::c_void, msg: u32, wparam: usize, lparam: isize)
+                -> i32;
+        }
+        const WM_CLOSE: u32 = 0x0010;
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    ctx.request_repaint();
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(800));
+        if TRAY_QUIT.load(Ordering::Acquire) {
+            keel_backend::emergency_release();
+            std::process::exit(0);
+        }
+    });
+}
+
+#[cfg(windows)]
+fn ask_window_to_show(ctx: &egui::Context) {
+    reveal_app_window();
+    SHOW_PENDING.store(true, Ordering::Release);
+    ctx.request_repaint();
+}
+
+#[cfg(windows)]
+fn start_show_watcher(ctx: egui::Context) {
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    thread::spawn(move || {
+        loop {
+            if keel_config::wait_show_request(250) {
+                reveal_app_window();
+                SHOW_PENDING.store(true, Ordering::Release);
+                ctx.request_repaint();
+            }
+        }
+    });
+}
+
+/// A top-level window that belongs to this program, not the tray icon's helper.
+#[cfg(any(windows, test))]
+fn window_is_sidewinder(class_name: &str, title: &str) -> bool {
+    title.contains("Sidewinder Syndicate Sound System") && class_name != "tray_icon_app"
+}
+
+#[cfg(windows)]
+fn reveal_app_window() -> bool {
+    let Some(hwnd) = find_app_window() else {
+        return false;
+    };
+    #[link(name = "user32")]
+    extern "system" {
+        fn ShowWindow(hwnd: *mut core::ffi::c_void, command: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut core::ffi::c_void) -> i32;
+        fn BringWindowToTop(hwnd: *mut core::ffi::c_void) -> i32;
+        fn keybd_event(key: u8, scan: u8, flags: u32, extra: usize);
+    }
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+    const VK_MENU: u8 = 0x12;
+    const KEYEVENTF_KEYUP: u32 = 2;
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        ShowWindow(hwnd, SW_SHOW);
+        // SetForegroundWindow is ignored unless this process is already in
+        // front. A momentary Alt press is the documented way to be allowed.
+        keybd_event(VK_MENU, 0, 0, 0);
+        SetForegroundWindow(hwnd);
+        BringWindowToTop(hwnd);
+        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+    }
+    true
+}
+
+#[cfg(windows)]
+fn find_app_window() -> Option<*mut core::ffi::c_void> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindow(hwnd: *mut core::ffi::c_void) -> i32;
+    }
+    static CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let cached = CACHED.load(Ordering::Acquire) as *mut core::ffi::c_void;
+    if !cached.is_null() && unsafe { IsWindow(cached) } != 0 {
+        return Some(cached);
+    }
+    let found = enum_app_window()?;
+    CACHED.store(found as usize, Ordering::Release);
+    Some(found)
+}
+
+#[cfg(windows)]
+fn enum_app_window() -> Option<*mut core::ffi::c_void> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(*mut core::ffi::c_void, isize) -> i32,
+            param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(hwnd: *mut core::ffi::c_void, process: *mut u32) -> u32;
+        fn GetClassNameW(hwnd: *mut core::ffi::c_void, buffer: *mut u16, max: i32) -> i32;
+        fn GetWindowTextW(hwnd: *mut core::ffi::c_void, buffer: *mut u16, max: i32) -> i32;
+    }
+    struct Search {
+        pid: u32,
+        found: *mut core::ffi::c_void,
+    }
+    unsafe extern "system" fn each(hwnd: *mut core::ffi::c_void, param: isize) -> i32 {
+        unsafe {
+            let search = &mut *(param as *mut Search);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != search.pid {
+                return 1;
+            }
+            let mut class_buf = [0u16; 64];
+            let class_len = GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32);
+            let class_name = if class_len > 0 {
+                String::from_utf16_lossy(&class_buf[..class_len as usize])
+            } else {
+                String::new()
+            };
+            let mut title_buf = [0u16; 256];
+            let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+            let title = if title_len > 0 {
+                String::from_utf16_lossy(&title_buf[..title_len as usize])
+            } else {
+                String::new()
+            };
+            if window_is_sidewinder(&class_name, &title) {
+                search.found = hwnd;
+                return 0;
+            }
+            1
+        }
+    }
+    let mut search = Search {
+        pid: std::process::id(),
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(each, &mut search as *mut Search as isize);
+    }
+    if search.found.is_null() {
+        None
+    } else {
+        Some(search.found)
+    }
+}
+
+fn show_was_requested() -> bool {
+    #[cfg(windows)]
+    {
+        SHOW_PENDING.swap(false, Ordering::AcqRel) || keel_config::take_show_request()
+    }
+    #[cfg(not(windows))]
+    {
+        keel_config::take_show_request()
+    }
 }
 #[cfg(not(windows))]
 fn init_tray(_ctx: egui::Context) -> Option<TrayState> { None }
+#[cfg(test)]
+mod show_tests {
+    use super::window_is_sidewinder;
+
+    #[test]
+    fn the_main_window_is_recognised_and_the_tray_helper_is_not() {
+        assert!(window_is_sidewinder(
+            "Window Class",
+            "Sidewinder Syndicate Sound System"
+        ));
+        assert!(!window_is_sidewinder(
+            "tray_icon_app",
+            "Sidewinder Syndicate Sound System"
+        ));
+        assert!(!window_is_sidewinder("Window Class", "Something else"));
+    }
+}
+
 #[cfg(windows)]
 fn tray_icon_icon() -> Option<tray_icon::Icon> {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/keel.png")).ok()?;

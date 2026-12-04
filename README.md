@@ -17,7 +17,15 @@ On Linux, with PipeWire and its Pulse compatibility service:
 - A microphone chain: a local voice cleaner, a noise gate, a compressor, and an equalizer. The cleaned signal is exposed as **Keel Microphone**. The mixed channels are also exposed as **Keel Stream Mix**, and each channel has a feed a capture tool can record on its own.
 - Opens from a login entry, if you turn that on. Settings live in one JSON file.
 
-On Windows the same window builds and the same settings file works. Sidewinder captures each managed program, runs the mixer, and plays the result to the headphones you select. Game, Chat, Media, Aux, and a Sidewinder microphone appear in Windows only after a driver Microsoft has signed is installed. That signed driver is not in the download yet, and the installer will not ask you to turn off Secure Boot. Until then, a second untreated copy of a program can still be heard unless you mute it in the window or move it onto a virtual cable you installed yourself, and Discord has no Sidewinder microphone to select. Details are in [docs/WINDOWS-AUDIO.md](docs/WINDOWS-AUDIO.md) and [driver/windows/README.md](driver/windows/README.md).
+On Windows the same window builds and the same settings file works. Sidewinder captures each managed program, runs the mixer, and plays the result to the headphones you select. Game, Media, and Aux stay on that per-program path. Discord and the other call apps are heard on Chat, and their own playback is turned down so you hear them once.
+
+The cleaned microphone is played into VB-CABLE's playback side, CABLE Input. In Discord, set the input device to CABLE Output and turn Discord's noise suppression off. The Sidewinder installer fetches the unmodified standard VB-CABLE package from VB-Audio and runs VB-Audio's own setup when that cable is not already installed. That step needs an administrator approval, and Windows has to be restarted before the device appears. An existing VB-CABLE is left alone. The package is not stored in this repository. Closing the window hides Sidewinder beside the clock; right-click that icon and choose Quit to exit.
+
+The origin of VB-CABLE: www.vb-cable.com
+
+VB-CABLE is a donationware, all participations are welcome.
+
+Details are in [docs/WINDOWS-AUDIO.md](docs/WINDOWS-AUDIO.md).
 
 ## Voice cleaning
 

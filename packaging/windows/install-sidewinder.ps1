@@ -4,10 +4,11 @@ Add-Type -AssemblyName System.Windows.Forms
 $ErrorActionPreference = 'Stop'
 $source = Split-Path -Parent $MyInvocation.MyCommand.Path
 $defaultDir = Join-Path $env:LOCALAPPDATA 'Programs\Sidewinder'
+. (Join-Path $source 'install-vb-cable.ps1')
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'Install Sidewinder Syndicate Sound System'
-$form.Size = New-Object System.Drawing.Size(560, 360)
+$form.Size = New-Object System.Drawing.Size(560, 520)
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -58,21 +59,27 @@ $ccStartup.Location = New-Object System.Drawing.Point(20, 180)
 $ccStartup.AutoSize = $true
 $form.Controls.Add($ccStartup)
 
+$credit = New-Object System.Windows.Forms.Label
+$credit.Text = "The virtual microphone is VB-CABLE by VB-Audio. If it is not already installed, Windows will ask for administrator approval and a restart before Discord can use it. An existing VB-CABLE is left as it is.`r`n`r`nThe origin of VB-CABLE: www.vb-cable.com`r`nVB-CABLE is a donationware, all participations are welcome."
+$credit.Location = New-Object System.Drawing.Point(20, 210)
+$credit.Size = New-Object System.Drawing.Size(510, 90)
+$form.Controls.Add($credit)
+
 $status = New-Object System.Windows.Forms.Label
 $status.Text = ''
-$status.Location = New-Object System.Drawing.Point(20, 250)
-$status.Size = New-Object System.Drawing.Size(510, 40)
+$status.Location = New-Object System.Drawing.Point(20, 390)
+$status.Size = New-Object System.Drawing.Size(510, 80)
 $form.Controls.Add($status)
 
 $install = New-Object System.Windows.Forms.Button
 $install.Text = 'Install'
-$install.Location = New-Object System.Drawing.Point(20, 200)
+$install.Location = New-Object System.Drawing.Point(20, 310)
 $install.Size = New-Object System.Drawing.Size(120, 32)
 $form.Controls.Add($install)
 
 $cancel = New-Object System.Windows.Forms.Button
 $cancel.Text = 'Cancel'
-$cancel.Location = New-Object System.Drawing.Point(155, 200)
+$cancel.Location = New-Object System.Drawing.Point(155, 310)
 $cancel.Size = New-Object System.Drawing.Size(120, 32)
 $form.Controls.Add($cancel)
 
@@ -152,8 +159,21 @@ $install.Add_Click({
             Remove-ItemProperty -Path $runKey -Name 'SidewinderCommandCenter' -ErrorAction SilentlyContinue
         }
 
+        $status.Text = 'Checking VB-CABLE…'
+        $form.Refresh()
+        $cable = Install-StandardVbCable
+        $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sidewinder'
+        New-Item -Path $uninstallKey -Force | Out-Null
+        $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$targetDir\uninstall-sidewinder.ps1`""
+        New-ItemProperty -Path $uninstallKey -Name 'DisplayName' -Value 'Sidewinder Syndicate Sound System' -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'InstallLocation' -Value $targetDir -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'DisplayIcon' -Value $installedExe -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'UninstallString' -Value $uninstallCmd -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
+
         if ($launch.Checked) { Start-Process -FilePath $installedExe }
-        $status.Text = "Installed to $targetDir"
+        $status.Text = "Installed to $targetDir`r`n$cable"
         $install.Enabled = $false
     } catch {
         $status.Text = $_.Exception.Message

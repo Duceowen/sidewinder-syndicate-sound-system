@@ -156,11 +156,9 @@ impl SmoothVoice {
                 0.25 * self.gain[bin - 1] + 0.5 * self.gain[bin] + 0.25 * self.gain[bin + 1];
         }
         self.shaped[BINS - 1] = self.gain[BINS - 1];
-        for bin in 0..BINS {
-            if protect[bin] {
-                self.shaped[bin] = self.shaped[bin].max(0.9);
-            }
-        }
+        // Do not punch the harmonic bins back up after smoothing. A deep
+        // notch between harmonics, with the lines forced loud, is the hollow
+        // tube sound. The noise tracker already refuses to learn those peaks.
         for bin in 0..BINS {
             let gain = self.shaped[bin];
             self.spectrum[bin] *= gain;
@@ -214,11 +212,13 @@ fn cola_sum(window: &[f32]) -> f32 {
 
 fn wiener(bin: usize, mag: f32, noise: f32, amount: f32) -> f32 {
     let freq = bin as f32 * SAMPLE_RATE / FFT_SIZE as f32;
-    let oversub = 1.8 + amount * 2.6;
-    let mut floor = (0.52 - amount * 0.32).clamp(0.16, 0.9);
+    // Light subtraction. Heavy oversubtraction scoops the gaps between
+    // harmonics and leaves a hollow, tube-like voice.
+    let oversub = 1.05 + amount * 0.45;
+    let mut floor = (0.88 - amount * 0.18).clamp(0.68, 0.95);
     // Leave the top octave mostly alone. That is the air in a voice.
     if freq >= 6_500.0 {
-        floor = floor.max(0.58);
+        floor = floor.max(0.82);
     }
     if mag <= 1.0e-8 {
         return floor;
@@ -321,7 +321,7 @@ mod tests {
         let noise_in = rms(&fan[n / 2..]);
         let noise_out = rms(&learned[n / 2..]);
         assert!(
-            noise_out < noise_in * 0.65,
+            noise_out < noise_in * 0.85,
             "fan noise rms {noise_out} vs {noise_in}"
         );
 
@@ -345,6 +345,35 @@ mod tests {
             "vowel fundamental was dulled ({fundamental})"
         );
         assert!(air > 0.55, "air at 8 kHz was stripped ({air})");
+    }
+
+    #[test]
+    fn a_clean_vowel_keeps_its_level_and_its_shape() {
+        let n = 48_000;
+        let mut vowel = vec![0.0f32; n];
+        for (i, sample) in vowel.iter_mut().enumerate() {
+            let t = i as f32 / SAMPLE_RATE;
+            *sample = (std::f32::consts::TAU * 180.0 * t).sin() * 0.12
+                + (std::f32::consts::TAU * 360.0 * t).sin() * 0.06
+                + (std::f32::consts::TAU * 540.0 * t).sin() * 0.03
+                + (std::f32::consts::TAU * 2_400.0 * t).sin() * 0.02;
+        }
+        let output = render(1.0, &vowel);
+        let lag = SMOOTH_DELAY_SAMPLES;
+        let inn = &vowel[n / 2..n / 2 + 8_000];
+        let out = &output[n / 2 + lag..n / 2 + lag + 8_000];
+        let level = rms(out) / rms(inn);
+        assert!(
+            (0.75..1.12).contains(&level),
+            "clean vowel level changed ({level})"
+        );
+        let dry = goertzel(inn, 360.0) / goertzel(inn, 180.0);
+        let wet = goertzel(out, 360.0) / goertzel(out, 180.0);
+        let shape = wet / dry;
+        assert!(
+            (0.75..1.30).contains(&shape),
+            "vowel shape was hollowed ({shape})"
+        );
     }
 
     #[test]

@@ -59,6 +59,10 @@ The Windows build talks to system DLLs (`ole32`, `mmdevapi`, and the WinRT strin
 
 ## Things we deliberately do not ship
 
-VB-CABLE is closed freeware. Its terms are not GPL-compatible for redistribution. A user may install it on their own; Keel will use the device if it is present. We do not include the driver, the installer, or the VB-Audio license, because we do not include the software.
+VB-CABLE is donationware from VB-Audio. Its terms are not GPL-compatible for linking or for modifying the driver. VB-Audio allows the unmodified standard package to be distributed with another product. This repository does not contain that package. The Windows installer fetches `VBCABLE_Driver_Pack46.zip` from `https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip` at install time, checks that the archive is the standard cable (not A+B or C+D) and that `VBCABLE_Setup_x64.exe` is signed by VB-Audio, then runs that setup unchanged. Sidewinder does not link against it. If VB-CABLE is already installed, the setup is not run.
+
+The origin of VB-CABLE: www.vb-cable.com
+
+VB-CABLE is a donationware, all participations are welcome.
 
 A signed build of any third-party virtual audio driver is that publisher's binary. MIT source upstream of such a driver does not by itself give us the right to redistribute the signed file. We do not.
