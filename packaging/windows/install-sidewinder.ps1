@@ -162,6 +162,16 @@ $install.Add_Click({
         $status.Text = 'Checking VB-CABLE…'
         $form.Refresh()
         $cable = Install-StandardVbCable
+        $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sidewinder'
+        New-Item -Path $uninstallKey -Force | Out-Null
+        $uninstallCmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$targetDir\uninstall-sidewinder.ps1`""
+        New-ItemProperty -Path $uninstallKey -Name 'DisplayName' -Value 'Sidewinder Syndicate Sound System' -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'InstallLocation' -Value $targetDir -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'DisplayIcon' -Value $installedExe -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'UninstallString' -Value $uninstallCmd -PropertyType String -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'NoModify' -Value 1 -PropertyType DWord -Force | Out-Null
+        New-ItemProperty -Path $uninstallKey -Name 'NoRepair' -Value 1 -PropertyType DWord -Force | Out-Null
+
         if ($launch.Checked) { Start-Process -FilePath $installedExe }
         $status.Text = "Installed to $targetDir`r`n$cable"
         $install.Enabled = $false

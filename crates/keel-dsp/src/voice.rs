@@ -59,7 +59,7 @@ const HUSH_FRAME: usize = 160;
 /// one 10 ms frame in front of this. `added_delay_samples` adds that frame.
 const ISOLATE_MODEL_DELAY: usize = 557;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VoiceMode {
     #[default]
@@ -73,6 +73,22 @@ pub enum VoiceMode {
     /// Hush. Also turns down quieter background speech.
     Isolate,
     Target,
+}
+
+impl<'de> Deserialize<'de> for VoiceMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.to_ascii_lowercase().as_str() {
+            "off" => VoiceMode::Off,
+            "smooth" => VoiceMode::Smooth,
+            "light" => VoiceMode::Light,
+            "strong" => VoiceMode::Strong,
+            "isolate" => VoiceMode::Isolate,
+            "target" => VoiceMode::Target,
+            // An unknown name must not reject the whole settings file.
+            _ => VoiceMode::Off,
+        })
+    }
 }
 
 impl VoiceMode {
@@ -627,6 +643,7 @@ impl Default for VoiceCleaner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
 
     fn rms(xs: &[f32]) -> f32 {
         let sum: f32 = xs.iter().map(|s| s * s).sum();

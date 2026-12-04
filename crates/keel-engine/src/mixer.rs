@@ -244,6 +244,22 @@ struct MicChain {
     cleaned: Vec<f32>,
 }
 
+/// One microphone sample from a stereo pair.
+///
+/// When one side is much louder, that side is the mic and the quiet side is
+/// ignored. When they match, they are averaged.
+pub fn headset_mono(left: f32, right: f32) -> f32 {
+    let left_abs = left.abs();
+    let right_abs = right.abs();
+    if left_abs > right_abs * 4.0 {
+        left
+    } else if right_abs > left_abs * 4.0 {
+        right
+    } else {
+        0.5 * (left + right)
+    }
+}
+
 /// Slow makeup so a noise model cannot leave the voice tiny.
 /// Boost is capped. It freezes while the gate is closed, so it does not
 /// turn the room back up.
@@ -265,11 +281,12 @@ impl Leveler {
     }
 
     fn gain_for(&mut self, level: f32, active: bool) -> f32 {
-        if active && level > 0.003 {
+        if active && level > 0.001 {
             self.env += (level - self.env) * self.follow;
             if self.env > 1.0e-4 {
-                // About -18 dBFS, and never more than +12 dB.
-                let desired = (0.126 / self.env).clamp(0.7, db_to_lin(12.0));
+                // About -14 dBFS, and never more than +18 dB. A quiet headset
+                // mic should still arrive at a normal speaking level.
+                let desired = (0.20 / self.env).clamp(0.7, db_to_lin(18.0));
                 self.gain += (desired - self.gain) * self.glide;
             }
         }
@@ -602,8 +619,9 @@ impl Mixer {
 
         for frame in 0..frames {
             let i = frame * 2;
-            // Mono sum. See the module note.
-            let mono = 0.5 * (mic[i] + mic[i + 1]);
+            // A headset often puts the mic on one side and silence on the other.
+            // Averaging that with silence makes the voice half as loud.
+            let mono = headset_mono(mic[i], mic[i + 1]);
             self.mic.mono[frame] = self.mic.highpass.process(mono) * params.mic.input_gain;
             peaks.mic_in = peaks.mic_in.max(self.mic.mono[frame].abs());
         }
@@ -713,6 +731,15 @@ fn targets(params: &DspParams) -> [(f32, f32); 4] {
 
 #[cfg(test)]
 mod tests {
+    use super::headset_mono;
+
+    #[test]
+    fn a_one_sided_headset_mic_is_not_halved() {
+        assert!((headset_mono(0.4, 0.0) - 0.4).abs() < 1.0e-6);
+        assert!((headset_mono(0.0, -0.3) - -0.3).abs() < 1.0e-6);
+        assert!((headset_mono(0.2, 0.2) - 0.2).abs() < 1.0e-6);
+    }
+
     use super::*;
     use keel_config::Config;
     use keel_dsp::{lin_to_db, CompressorParams, EqSettings, FilterKind, GateParams, VoiceMode};

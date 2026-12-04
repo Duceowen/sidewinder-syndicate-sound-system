@@ -1684,6 +1684,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_voice_mode_does_not_reject_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{"version": 7, "mic": {"voice": {"mode": "not-a-mode"}}}"#).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.mic.voice.mode, keel_dsp::VoiceMode::Off);
+        fs::write(&path, r#"{"version": 7, "mic": {"voice": {"mode": "smooth"}}}"#).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.mic.voice.mode, keel_dsp::VoiceMode::Smooth);
+    }
+
+    #[test]
     fn voice_settings_are_lightweight_by_default_and_sanitized() {
         let mut config = Config::default();
         assert_eq!(config.mic.voice.mode, keel_dsp::VoiceMode::Off);

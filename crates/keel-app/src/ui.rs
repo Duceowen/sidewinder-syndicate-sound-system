@@ -253,9 +253,13 @@ impl eframe::App for KeelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Quit is checked before a show. Showing a hidden window is what lets
         // this frame run at all; the quit flag then closes it.
-        let quit = TRAY_QUIT.swap(false, Ordering::Relaxed);
+        let quit = TRAY_QUIT.load(Ordering::Acquire);
         if quit {
             self.allow_close = true;
+        }
+        if ctx.input(|i| i.viewport().close_requested()) && self.allow_close {
+            TRAY_QUIT.store(false, Ordering::Release);
+        } else if quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if show_was_requested() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -2036,15 +2040,36 @@ fn init_tray(ctx: egui::Context) -> Option<TrayState> {
         if event.id == show_id {
             ask_window_to_show(&ctx_menu);
         } else if event.id == quit_id {
-            TRAY_QUIT.store(true, Ordering::Relaxed);
-            // The close is applied on a frame. The window has to be visible
-            // before Windows will deliver the paint that runs that frame.
-            reveal_app_window();
-            ctx_menu.request_repaint();
+            quit_from_tray(&ctx_menu);
         }
     }));
     start_show_watcher(ctx);
     Some(TrayState { _tray: tray })
+}
+
+#[cfg(windows)]
+fn quit_from_tray(ctx: &egui::Context) {
+    TRAY_QUIT.store(true, Ordering::Release);
+    reveal_app_window();
+    if let Some(hwnd) = find_app_window() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PostMessageW(hwnd: *mut core::ffi::c_void, msg: u32, wparam: usize, lparam: isize)
+                -> i32;
+        }
+        const WM_CLOSE: u32 = 0x0010;
+        unsafe {
+            PostMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+    }
+    ctx.request_repaint();
+    thread::spawn(|| {
+        thread::sleep(Duration::from_millis(800));
+        if TRAY_QUIT.load(Ordering::Acquire) {
+            keel_backend::emergency_release();
+            std::process::exit(0);
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -2072,6 +2097,7 @@ fn start_show_watcher(ctx: egui::Context) {
 }
 
 /// A top-level window that belongs to this program, not the tray icon's helper.
+#[cfg(any(windows, test))]
 fn window_is_sidewinder(class_name: &str, title: &str) -> bool {
     title.contains("Sidewinder Syndicate Sound System") && class_name != "tray_icon_app"
 }

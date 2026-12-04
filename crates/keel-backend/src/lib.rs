@@ -38,4 +38,4 @@ pub use linux::{reconcile_login_startup, set_start_on_login, Session};
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub use unsupported::{reconcile_login_startup, set_start_on_login, Session};
 #[cfg(target_os = "windows")]
-pub use windows::{reconcile_login_startup, set_start_on_login, Session};
+pub use windows::{emergency_release, reconcile_login_startup, set_start_on_login, Session};

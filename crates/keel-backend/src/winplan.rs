@@ -725,6 +725,24 @@ pub fn play_captured_mix(is_chat: bool, silence_apps: bool, raw_muted: bool) -> 
     suppress_raw_playback(is_chat, silence_apps) && raw_muted
 }
 
+/// A playback device a person can actually hear. Cables and streaming
+/// endpoints are not this: sending a game there leaves the headphones silent.
+pub fn is_listening_playback(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("cable input")
+        || lower.contains("cable in")
+        || lower.contains("vb-audio virtual cable")
+        || lower.contains("streaming speakers")
+        || lower.contains("streaming microphone")
+    {
+        return false;
+    }
+    if is_standard_vb_cable_playback(name) {
+        return false;
+    }
+    !lower.trim().is_empty()
+}
+
 /// Capture level that counts as "we are receiving this app".
 pub const CAPTURE_AUDIBLE: f32 = 0.01;
 /// Session meter level that counts as "the app is still producing audio".
@@ -882,6 +900,10 @@ mod tests {
         assert!(!is_standard_vb_cable_playback(
             "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)"
         ));
+        assert!(is_listening_playback("Headphones (A50 Game)"));
+        assert!(!is_listening_playback("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(!is_listening_playback("CABLE In 16ch (VB-Audio Virtual Cable)"));
+        assert!(!is_listening_playback("Speakers (Streaming Speakers)"));
         let devices = [
             ("line", "Line (CABLE Input (VB-Audio Virtual Cable))"),
             ("main", "CABLE Input (VB-Audio Virtual Cable)"),
