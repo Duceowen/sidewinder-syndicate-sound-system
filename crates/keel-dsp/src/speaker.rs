@@ -1,6 +1,7 @@
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -10,11 +11,18 @@ use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use realfft::RealFftPlanner;
 
-use crate::{db_to_lin, smooth_coeff, VoiceMode, VoiceParams, SAMPLE_RATE};
+use crate::{db_to_lin, smooth_coeff, Biquad, FilterKind, VoiceMode, VoiceParams, SAMPLE_RATE};
 
 const MODEL_BYTES: u64 = 26_530_309;
 const EMBEDDING_DIM: usize = 256;
-const WINDOW: usize = 12_000;
+/// Analysis window at 16 kHz. 400 ms is enough for an embedding and is about
+/// half the work of the old 750 ms window.
+const ANALYSIS_16K: usize = 6_400;
+/// How often a new score is requested, at 16 kHz (100 ms).
+const HOP_16K: usize = 1_600;
+/// Fixed delay while My voice is selected. The model runs beside this, so a
+/// slow embedding does not hold the microphone.
+pub const TARGET_DELAY_SAMPLES: usize = HOP_16K * 3;
 const ENROLL_WINDOW: usize = 8_000;
 const ENROLL_SAMPLES: usize = 3;
 const ENROLL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -31,6 +39,7 @@ pub struct EnrollmentInfo {
 
 #[derive(Debug)]
 enum Command {
+    #[allow(dead_code)]
     Analyze {
         id: u64,
         window: Vec<f32>,
@@ -53,6 +62,37 @@ enum Response {
 struct PendingChunk {
     id: u64,
     samples: Vec<f32>,
+}
+
+/// One analysis the audio thread fills and the worker reads.
+///
+/// The audio thread writes the window only while `state` is 0, then stores 1
+/// with release ordering. The worker swaps 1 to 2, reads, writes the gain, and
+/// stores 0. Those are the only accesses, so the callback does not lock.
+struct AnalysisJob {
+    state: AtomicU8,
+    gain_bits: AtomicU32,
+    failed: AtomicBool,
+    window: UnsafeCell<Box<[f32]>>,
+    profile: UnsafeCell<[f32; EMBEDDING_DIM]>,
+    threshold: UnsafeCell<f32>,
+    strength: UnsafeCell<f32>,
+}
+
+unsafe impl Sync for AnalysisJob {}
+
+impl AnalysisJob {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(0),
+            gain_bits: AtomicU32::new(1.0f32.to_bits()),
+            failed: AtomicBool::new(false),
+            window: UnsafeCell::new(vec![0.0; ANALYSIS_16K].into_boxed_slice()),
+            profile: UnsafeCell::new([0.0; EMBEDDING_DIM]),
+            threshold: UnsafeCell::new(0.42),
+            strength: UnsafeCell::new(0.8),
+        }
+    }
 }
 
 struct SpeakerModel {
@@ -127,18 +167,73 @@ impl SpeakerModel {
     }
 }
 
+fn poll_job(
+    job: &AnalysisJob,
+    speaker: &mut Option<SpeakerModel>,
+    failure: &mut Option<String>,
+    model: &Path,
+    runtime: &Path,
+) {
+    if job.state.load(Ordering::Acquire) != 1 {
+        return;
+    }
+    if job
+        .state
+        .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    if speaker.is_none() && failure.is_none() {
+        match SpeakerModel::load(model, runtime) {
+            Ok(loaded) => *speaker = Some(loaded),
+            Err(err) => *failure = Some(err),
+        }
+    }
+    let gain = if failure.is_some() {
+        job.failed.store(true, Ordering::Relaxed);
+        1.0
+    } else if let Some(model) = speaker.as_mut() {
+        // The audio thread will not touch these until we store state 0.
+        let (window, profile, threshold, strength) = unsafe {
+            (
+                &*job.window.get(),
+                *job.profile.get(),
+                *job.threshold.get(),
+                *job.strength.get(),
+            )
+        };
+        match model.embed(window) {
+            Ok(Some(embedding)) => target_gain(cosine(&profile, &embedding), threshold, strength),
+            Ok(None) => f32::from_bits(job.gain_bits.load(Ordering::Relaxed)),
+            Err(_) => {
+                job.failed.store(true, Ordering::Relaxed);
+                1.0
+            }
+        }
+    } else {
+        1.0
+    };
+    job.gain_bits.store(gain.to_bits(), Ordering::Release);
+    job.state.store(0, Ordering::Release);
+}
+
 fn worker(
     model: PathBuf,
     runtime: PathBuf,
     commands: Receiver<Command>,
     responses: Sender<Response>,
     stop: Arc<AtomicBool>,
+    job: Arc<AnalysisJob>,
 ) {
     let mut speaker: Option<SpeakerModel> = None;
     let mut failure: Option<String> = None;
     while !stop.load(Ordering::Relaxed) {
-        let Ok(command) = commands.recv() else {
-            break;
+        poll_job(&job, &mut speaker, &mut failure, &model, &runtime);
+        let command = match commands.recv_timeout(Duration::from_millis(4)) {
+            Ok(command) => command,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
         if speaker.is_none() && failure.is_none() {
             match SpeakerModel::load(&model, &runtime) {
@@ -196,8 +291,18 @@ pub struct TargetVoiceGate {
     responses: Option<Receiver<Response>>,
     thread: Option<JoinHandle<()>>,
     stop: Option<Arc<AtomicBool>>,
-    input_chunk: Vec<f32>,
-    analysis_chunk: Vec<f32>,
+    job: Option<Arc<AnalysisJob>>,
+    delay: Vec<f32>,
+    delay_pos: usize,
+    live_analysis: Vec<f32>,
+    live_pos: usize,
+    live_filled: bool,
+    live_hop: usize,
+    live_decim: usize,
+    live_lp: Biquad,
+    live_lp2: Biquad,
+    attack: f32,
+    release: f32,
     downsample: [f32; 3],
     downsample_count: usize,
     next_id: u64,
@@ -230,13 +335,23 @@ impl TargetVoiceGate {
             responses: None,
             thread: None,
             stop: None,
-            input_chunk: Vec::with_capacity(WINDOW * 3),
-            analysis_chunk: Vec::with_capacity(WINDOW),
+            job: None,
+            delay: vec![0.0; TARGET_DELAY_SAMPLES],
+            delay_pos: 0,
+            live_analysis: vec![0.0; ANALYSIS_16K],
+            live_pos: 0,
+            live_filled: false,
+            live_hop: 0,
+            live_decim: 0,
+            live_lp: Biquad::design(FilterKind::LowPass, 7_000.0, 0.0, 0.707, SAMPLE_RATE),
+            live_lp2: Biquad::design(FilterKind::LowPass, 7_000.0, 0.0, 0.707, SAMPLE_RATE),
+            attack: smooth_coeff(0.015, SAMPLE_RATE),
+            release: smooth_coeff(0.12, SAMPLE_RATE),
             downsample: [0.0; 3],
             downsample_count: 0,
             next_id: 0,
             pending: VecDeque::with_capacity(4),
-            ready: VecDeque::with_capacity(WINDOW * 3 * 2),
+            ready: VecDeque::with_capacity(TARGET_DELAY_SAMPLES * 2),
             gain: 1.0,
             status: String::new(),
             enrolling: false,
@@ -309,7 +424,7 @@ impl TargetVoiceGate {
                 return;
             }
             for sample in input {
-                self.accept_sample(*sample, true);
+                self.accept_sample(*sample);
             }
             self.poll_responses();
             return;
@@ -318,15 +433,48 @@ impl TargetVoiceGate {
             output.copy_from_slice(input);
             return;
         }
-        for sample in input {
-            self.accept_sample(*sample, false);
+        self.note_model_failure();
+        let frames = input.len().min(output.len());
+        for index in 0..frames {
+            let sample = input[index];
+            let delayed = self.delay[self.delay_pos];
+            self.delay[self.delay_pos] = sample;
+            self.delay_pos += 1;
+            if self.delay_pos == self.delay.len() {
+                self.delay_pos = 0;
+            }
+            let low = self.live_lp2.process(self.live_lp.process(sample));
+            self.live_decim += 1;
+            if self.live_decim == 3 {
+                self.live_decim = 0;
+                self.live_analysis[self.live_pos] = low;
+                self.live_pos += 1;
+                if self.live_pos == self.live_analysis.len() {
+                    self.live_pos = 0;
+                    self.live_filled = true;
+                }
+                self.live_hop += 1;
+                if self.live_hop == HOP_16K && self.live_filled {
+                    self.live_hop = 0;
+                    self.submit_window();
+                }
+            }
+            let target = self
+                .job
+                .as_ref()
+                .map(|job| f32::from_bits(job.gain_bits.load(Ordering::Acquire)))
+                .unwrap_or(1.0);
+            let coeff = if target > self.gain {
+                self.attack
+            } else {
+                self.release
+            };
+            self.gain += (target - self.gain) * coeff;
+            output[index] = delayed * self.gain;
         }
-        self.poll_responses();
-        let count = output.len().min(self.ready.len());
-        for (dst, src) in output.iter_mut().zip(self.ready.drain(..count)) {
-            *dst = src;
+        if frames < output.len() {
+            output[frames..].fill(0.0);
         }
-        output[count..].fill(0.0);
     }
 
     pub fn start_enrollment(&mut self) {
@@ -403,10 +551,22 @@ impl TargetVoiceGate {
         let runtime = self.runtime.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
+        let job = Arc::new(AnalysisJob::new());
+        let thread_job = Arc::clone(&job);
         self.thread = thread::Builder::new()
             .name("keel-speaker".into())
-            .spawn(move || worker(model, runtime, command_rx, response_tx, thread_stop))
+            .spawn(move || {
+                worker(
+                    model,
+                    runtime,
+                    command_rx,
+                    response_tx,
+                    thread_stop,
+                    thread_job,
+                )
+            })
             .ok();
+        self.job = Some(job);
         self.commands = Some(command_tx);
         self.responses = Some(response_rx);
         self.stop = Some(stop);
@@ -418,33 +578,80 @@ impl TargetVoiceGate {
         if let Some(stop) = self.stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
-        self.thread.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        self.job.take();
     }
 
     fn reset_analysis(&mut self) {
-        self.input_chunk.clear();
-        self.analysis_chunk.clear();
         self.downsample_count = 0;
         self.next_id = self.next_id.wrapping_add(1);
-        while let Some(chunk) = self.pending.pop_front() {
-            self.ready.extend(chunk.samples);
-        }
+        self.pending.clear();
         self.ready.clear();
         self.gain = 1.0;
+        self.delay.fill(0.0);
+        self.delay_pos = 0;
+        self.live_analysis.fill(0.0);
+        self.live_pos = 0;
+        self.live_filled = false;
+        self.live_hop = 0;
+        self.live_decim = 0;
+        if let Some(job) = &self.job {
+            job.gain_bits.store(1.0f32.to_bits(), Ordering::Relaxed);
+        }
     }
 
-    fn accept_sample(&mut self, sample: f32, enrolling: bool) {
+    fn note_model_failure(&mut self) {
+        let failed = self
+            .job
+            .as_ref()
+            .map(|job| job.failed.load(Ordering::Relaxed))
+            .unwrap_or(false);
+        if failed && !self.status.starts_with("Speaker model") {
+            self.status =
+                "Speaker model is unavailable. The microphone is delayed, but not filtered.".into();
+        }
+    }
+
+    fn submit_window(&mut self) {
+        let Some(job) = self.job.as_ref() else {
+            return;
+        };
+        if job.state.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        let Some(profile) = self.profile.as_ref() else {
+            return;
+        };
+        if profile.len() != EMBEDDING_DIM {
+            return;
+        }
+        unsafe {
+            let dst = &mut *job.window.get();
+            let pos = self.live_pos;
+            let tail = ANALYSIS_16K - pos;
+            dst[..tail].copy_from_slice(&self.live_analysis[pos..]);
+            dst[tail..].copy_from_slice(&self.live_analysis[..pos]);
+            let slot = &mut *job.profile.get();
+            for (into, value) in slot.iter_mut().zip(profile) {
+                *into = *value;
+            }
+            *job.threshold.get() = self.threshold;
+            *job.strength.get() = self.strength;
+        }
+        job.state.store(1, Ordering::Release);
+    }
+
+    fn accept_sample(&mut self, sample: f32) {
         self.downsample[self.downsample_count] = sample;
         self.downsample_count += 1;
         if self.downsample_count < 3 {
-            if !enrolling {
-                self.input_chunk.push(sample);
-            }
             return;
         }
         let value = (self.downsample[0] + self.downsample[1] + self.downsample[2]) / 3.0;
         self.downsample_count = 0;
-        if enrolling {
+        {
             self.enrollment_peak = self.enrollment_peak.max(value.abs());
             self.enrollment.push(value);
             if self.enrollment.len() == ENROLL_WINDOW {
@@ -465,46 +672,12 @@ impl TargetVoiceGate {
                     self.enrollment_pending += 1;
                     let collected = self.enrollment_good + self.enrollment_pending;
                     let step = collected.min(ENROLL_SAMPLES);
-                    self.status = format!(
-                        "Listening… keep talking naturally ({step}/{ENROLL_SAMPLES} good)"
-                    );
+                    self.status =
+                        format!("Listening… keep talking naturally ({step}/{ENROLL_SAMPLES} good)");
                 } else {
                     self.enrollment_rejected += 1;
                     self.status = "Voice engine is not ready. Try again.".into();
                 }
-            }
-        } else {
-            self.input_chunk.push(sample);
-            self.analysis_chunk.push(value);
-            if self.analysis_chunk.len() == WINDOW {
-                let window = std::mem::take(&mut self.analysis_chunk);
-                let samples = std::mem::take(&mut self.input_chunk);
-                let id = self.next_id;
-                self.next_id = self.next_id.wrapping_add(1);
-                if let Some(profile) = self.profile.as_ref() {
-                    if self.pending.len() < 4
-                        && self
-                            .commands
-                            .as_ref()
-                            .and_then(|sender| {
-                                sender
-                                    .send(Command::Analyze {
-                                        id,
-                                        window,
-                                        profile: profile.clone(),
-                                    })
-                                    .ok()
-                            })
-                            .is_some()
-                    {
-                        self.pending.push_back(PendingChunk { id, samples });
-                        return;
-                    }
-                }
-                while let Some(chunk) = self.pending.pop_front() {
-                    self.ready.extend(chunk.samples);
-                }
-                self.ready.extend(samples);
             }
         }
     }
@@ -548,7 +721,9 @@ impl TargetVoiceGate {
                             self.status = format!(
                                 "Good sample {step}/{ENROLL_SAMPLES}. Keep talking naturally."
                             );
-                            if self.enrollment_good >= ENROLL_SAMPLES && self.enrollment_pending == 0 {
+                            if self.enrollment_good >= ENROLL_SAMPLES
+                                && self.enrollment_pending == 0
+                            {
                                 self.finish_enrollment();
                             }
                         }
@@ -619,6 +794,12 @@ impl TargetVoiceGate {
 impl Default for TargetVoiceGate {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for TargetVoiceGate {
+    fn drop(&mut self) {
+        self.stop_worker();
     }
 }
 
@@ -849,6 +1030,40 @@ fn mel_filterbank() -> &'static Vec<[f64; N_FFT_BINS]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn my_voice_delays_by_one_hop_and_does_not_wait_on_the_model() {
+        let mut gate = TargetVoiceGate::new();
+        let mut profile = vec![0.0; EMBEDDING_DIM];
+        profile[0] = 1.0;
+        gate.set_profile(&profile);
+        gate.set(&VoiceParams {
+            mode: VoiceMode::Target,
+            strength: 0.8,
+            target_threshold: 0.5,
+            ..VoiceParams::default()
+        });
+        let n = TARGET_DELAY_SAMPLES + 8_000;
+        let mut input = vec![0.0; n];
+        input[200] = 0.8;
+        let mut output = vec![0.0; n];
+        let started = std::time::Instant::now();
+        gate.process(&input, &mut output);
+        let elapsed = started.elapsed();
+        let peak = output
+            .iter()
+            .position(|sample| sample.abs() > 0.4)
+            .expect("delayed impulse missing");
+        assert_eq!(peak, 200 + TARGET_DELAY_SAMPLES);
+        assert!(
+            elapsed.as_millis() < 500,
+            "the microphone waited on the speaker model ({elapsed:?})"
+        );
+        assert_eq!(
+            TARGET_DELAY_SAMPLES as f32 * 1_000.0 / SAMPLE_RATE,
+            VoiceMode::Target.added_delay_ms()
+        );
+    }
 
     #[test]
     fn target_gain_opens_at_the_threshold_and_closes_below_it() {

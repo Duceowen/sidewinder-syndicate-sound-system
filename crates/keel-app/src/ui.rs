@@ -962,6 +962,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
             ui.horizontal(|ui| { ui.label(self.t("mic.type")); let mut kind = self.config.mic.mic_type; let selected = self.t(kind.label_key()); egui::ComboBox::from_id_salt("mic-type").selected_text(selected).show_ui(ui, |ui| { for choice in MicType::all() { ui.selectable_value(&mut kind, choice, self.t(choice.label_key())); } }); if kind != self.config.mic.mic_type { self.config.mic.mic_type = kind; self.push(); } });
             let mut mode = self.config.mic.voice.mode;
             ui.horizontal_wrapped(|ui| { for choice in VoiceMode::all() { if ui.selectable_value(&mut mode, choice, self.t(choice.label_key())).clicked() { self.config.mic.voice.mode = mode; self.push(); } } });
+            ui.label(RichText::new(self.t(self.config.mic.voice.mode.hint_key())).size(11.0).color(colors.text_muted));
             if self.config.mic.voice.mode == VoiceMode::Target {
                 ui.horizontal(|ui| {
                     let enrolled = !self.config.mic.voice_profile.is_empty();
@@ -987,7 +988,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                     };
                     ui.label(RichText::new(status).size(12.0).color(colors.text_muted));
                 });
-                ui.label(RichText::new("My voice keeps only speech matching your enrolled voice. It adds about 0.8 seconds of delay. Your profile stays on this computer.").size(11.0).color(colors.text_muted));
+                ui.label(RichText::new(self.t("mic.hint.target")).size(11.0).color(colors.text_muted));
             }
             ui.horizontal(|ui| { ui.label(self.t("mic.strength")); let mut strength = self.config.mic.voice.strength; if ui.add(Slider::new(&mut strength, 0.0..=1.0)).changed() { self.config.mic.voice.strength = strength; self.push(); } });
             ui.horizontal(|ui| { ui.label(self.t("mic.input_gain")).on_hover_text(self.t("mic.input_gain.hint")); let mut boost = self.config.mic.input_gain_db; if ui.add(Slider::new(&mut boost, 0.0..=30.0).suffix(" dB")).on_hover_text(self.t("mic.input_gain.hint")).changed() { self.config.mic.input_gain_db = boost; self.push(); } });
@@ -1011,6 +1012,17 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                 let mut auto = self.config.channels[0].auto_level;
                 if ui.checkbox(&mut auto, self.t("game.auto_level")).on_hover_text(self.t("game.auto_level.hint")).changed() {
                     self.config.channels[0].auto_level = auto;
+                    self.push();
+                }
+            }
+            if index == 1 {
+                let mut clean = self.config.channels[1].cleanup.enabled;
+                if ui.checkbox(&mut clean, self.t("chat.cleanup")).on_hover_text(self.t("chat.cleanup.hint")).changed() {
+                    if clean {
+                        self.config.channels[1].cleanup = keel_config::IncomingCleanupConfig::chat();
+                    } else {
+                        self.config.channels[1].cleanup.enabled = false;
+                    }
                     self.push();
                 }
             }
@@ -1213,7 +1225,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         let mut choice = current.clone();
         ui.radio_value(&mut choice, "app".to_string(), self.t("mic.who.app").replace("{app}", &app_name));
         ui.radio_value(&mut choice, "keel".to_string(), self.t("mic.who.keel"));
-        if choice != current { self.config.set_mic_cleaner(&app.match_key, &app_name, &choice); if choice == "keel" && self.config.mic.voice.mode == keel_dsp::VoiceMode::Off { self.config.mic.voice.mode = keel_dsp::VoiceMode::Light; self.config.mic.compressor = keel_dsp::CompressorParams::clean(); self.config.mic.highpass = true; } self.push(); }
+        if choice != current { self.config.set_mic_cleaner(&app.match_key, &app_name, &choice); if choice == "keel" && self.config.mic.voice.mode == keel_dsp::VoiceMode::Off { self.config.mic.voice.mode = keel_dsp::VoiceMode::Smooth; self.config.mic.voice.strength = self.config.mic.voice.strength.clamp(0.7, 1.0); self.config.mic.compressor = keel_dsp::CompressorParams { threshold_db: -18.0, ratio: 1.6, attack_ms: 20.0, release_ms: 240.0, makeup_db: 1.0, knee_db: 10.0, ..keel_dsp::CompressorParams::clean() }; self.config.mic.highpass = true; } self.push(); }
         if choice == "keel" { let steps = self.t(mic_steps_key(&app.match_key)); ui.label(RichText::new(steps.clone()).size(13.0).color(colors.text)); ui.horizontal(|ui| { if ui.button(self.t("mic.copy")).clicked() { ui.ctx().copy_text(steps); } }); let status = self.mic_check_line(app); ui.label(RichText::new(status.1).color(if status.0 { colors.ok } else { colors.warning })); }
     }
 
@@ -1239,7 +1251,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
                     EnrollStage::Intro => {
                         ui.label(RichText::new("Guided voice enrollment").size(16.0).strong());
                         ui.add_space(6.0);
-                        ui.label("My voice keeps only speech that matches your enrolled voice. It is useful in noisy rooms, but it adds about 0.8 seconds of delay to Discord.");
+                        ui.label(self.t("mic.hint.target"));
                         ui.add_space(4.0);
                         ui.label("The voice model runs only while this mode is selected. The voice profile is stored on this computer and is never uploaded.");
                         ui.add_space(4.0);

@@ -21,17 +21,21 @@ On Windows the same window builds and the same settings file works. Keel capture
 
 ## Voice cleaning
 
-Three offline choices, all with the weights inside the program:
+Smooth is the one to start with. It stays at 48 kHz, turns down a steady fan or hiss, and leaves the voice full-band. The others are still there.
 
-| Mode | Model | What it is good at | Delay | Cost |
+| Mode | What it uses | What it is good at | Delay | Cost |
 | --- | --- | --- | --- | --- |
-| Light | RNNoise (`nnnoiseless`) | Fans, hiss, keyboard noise | about 20 ms | well under real time; a small slice of one core |
-| Strong | DeepFilterNet3 (`dfn3_rs`) | Televisions, clatter, messy rooms | about 40 ms | higher, still meant to run on CPU |
-| Isolate | Hush (`hush-vani`) | Those, and quieter voices behind you | about 20 ms | the model runs at 16 kHz and is resampled |
+| Smooth | Spectral floor in Keel. No extra model. | A natural full-band voice. Fans, hiss, hum. | 21.3 ms | well under real time |
+| Light | RNNoise (`nnnoiseless`) | Fans, hiss, keyboard noise | 10 ms | a small slice of one core |
+| Strong | DeepFilterNet3 (`dfn3_rs`) | Televisions, clatter, messy rooms | 40 ms | higher, still meant to run on CPU |
+| Isolate | Hush (`hush-vani`), band-limited to 16 kHz, with the air mixed back | Those, and quieter voices behind you | 21.6 ms | the model is the cost; the resampling is not |
+| My voice | Speaker embedding, only while selected | Keeps the enrolled voice | 100 ms | the model runs beside the mic and does not add delay on top of the 100 ms |
 
-Isolate does not try to guess who a person is. A voice as loud as yours, in the same microphone, still comes through. Strength is a wet/dry control (or, for the heavier models, how deep the cut is allowed to go).
+Isolate does not try to guess who a person is. A voice as loud as yours, in the same microphone, still comes through. Strength is how deep the cut is allowed to go.
 
-A debug build of Light mode processes one second of audio in under a second. Release builds are faster. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the chain and the numbers we remeasure.
+Chat can clean up what other people send: steady noise such as a fan or hiss, and the decaying tail of a room. It adds 10.7 ms. It does not low-pass the voice, and it cannot cancel an echo it has no separate copy of. The switch is on the Chat channel.
+
+A debug build of Light and Smooth each process one second of audio in well under a second. Release builds are faster. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the chain and the numbers the tests lock in.
 
 ## Themes and languages
 
@@ -92,7 +96,7 @@ The owner mostly writes Python. The audio path is Rust anyway, for a boring reas
 cargo test --workspace
 ```
 
-The equalizer tests check cookbook biquad magnitudes, including a real sine through the filter, and that the filters stay stable. Settings tests round-trip the JSON file, including a broken file (which must error instead of being overwritten) and a partial file. Routing tests check pins without a sound server. Voice tests check that the light cleaner lowers noise, keeps a harmonic, and runs faster than real time, and that the heavier models return finite audio.
+The equalizer tests check cookbook biquad magnitudes, including a real sine through the filter, and that the filters stay stable. Settings tests round-trip the JSON file, including a broken file (which must error instead of being overwritten) and a partial file. Routing tests check pins without a sound server. Voice tests check that Smooth and Light lower steady noise, keep a vowel and the air above it, match the published delay, and run faster than real time. Incoming-cleanup tests check a fan, a kept vowel, and a decaying room tail.
 
 Continuous integration runs that suite on Linux and Windows.
 

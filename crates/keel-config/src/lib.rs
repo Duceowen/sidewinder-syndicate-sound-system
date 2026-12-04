@@ -15,7 +15,7 @@ use keel_dsp::{CompressorParams, EqBand, EqSettings, GateParams, VoiceParams, MA
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
-pub const CONFIG_VERSION: u32 = 6;
+pub const CONFIG_VERSION: u32 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -152,6 +152,46 @@ pub struct IncomingCleanupConfig {
     pub lowpass_hz: f32,
     pub gate: GateParams,
     pub compressor: CompressorParams,
+    /// How hard to turn down steady noise such as a fan or hiss. 0 leaves it.
+    #[serde(default)]
+    pub denoise: f32,
+    /// How hard to turn down late room sound. 0 leaves it. There is no far-end
+    /// reference, so this follows the decay after a syllable rather than a
+    /// separate echo of a known signal.
+    #[serde(default)]
+    pub dereverb: f32,
+}
+
+impl IncomingCleanupConfig {
+    /// Gentle cleanup for other people's voices. The low pass stays open so
+    /// the voice does not lose its air, and the gate only tucks the floor.
+    pub fn chat() -> Self {
+        Self {
+            enabled: true,
+            highpass: true,
+            lowpass_hz: 20_000.0,
+            denoise: 0.75,
+            dereverb: 0.55,
+            gate: GateParams {
+                enabled: true,
+                threshold_db: -58.0,
+                range_db: -10.0,
+                attack_ms: 8.0,
+                hold_ms: 180.0,
+                release_ms: 280.0,
+                hysteresis_db: 8.0,
+            },
+            compressor: CompressorParams {
+                enabled: true,
+                threshold_db: -20.0,
+                ratio: 1.6,
+                attack_ms: 18.0,
+                release_ms: 220.0,
+                makeup_db: 0.5,
+                knee_db: 10.0,
+            },
+        }
+    }
 }
 
 impl Default for IncomingCleanupConfig {
@@ -170,6 +210,8 @@ impl Default for IncomingCleanupConfig {
                 hysteresis_db: 8.0,
             },
             compressor: CompressorParams::clean(),
+            denoise: 0.0,
+            dereverb: 0.0,
         }
     }
 }
@@ -396,6 +438,7 @@ impl Default for Config {
                 for channel in channels.iter_mut().skip(1) {
                     channel.auto_level = false;
                 }
+                channels[1].cleanup = IncomingCleanupConfig::chat();
                 channels
             },
             pins: Vec::new(),
@@ -425,6 +468,9 @@ impl Config {
             // makes sense on Media and Aux, where music and video live.
             channel.auto_level &= index == 0;
             channel.background_mode &= index >= 2;
+            channel.cleanup.denoise = channel.cleanup.denoise.clamp(0.0, 1.0);
+            channel.cleanup.dereverb = channel.cleanup.dereverb.clamp(0.0, 1.0);
+            channel.cleanup.lowpass_hz = channel.cleanup.lowpass_hz.clamp(1_000.0, 20_000.0);
         }
         self.windows_park_device = self.windows_park_device.trim().to_string();
         self.mic.volume = self.mic.volume.clamp(0.0, max_volume);
@@ -519,6 +565,15 @@ impl Config {
             // person had deliberately chosen a looser threshold.
             cfg.mic.voice.target_threshold = cfg.mic.voice.target_threshold.min(0.42);
             cfg.mic.voice.strength = cfg.mic.voice.strength.min(0.8);
+        }
+        if cfg.version < 7 {
+            // Chat had no noise cleanup. Turn the gentle preset on when the
+            // saved strip is still the old disabled default. A file that
+            // already enabled cleanup, or set its own amount, is left alone.
+            let chat = &cfg.channels[1].cleanup;
+            if !chat.enabled && chat.denoise <= 0.0 && chat.dereverb <= 0.0 {
+                cfg.channels[1].cleanup = IncomingCleanupConfig::chat();
+            }
         }
         cfg.sanitize();
         Ok(cfg)
@@ -1548,6 +1603,32 @@ mod tests {
         assert_eq!(cfg.pins[0].label, "Talk Nightly");
         cfg.forget_pin("TALK");
         assert!(cfg.pins.is_empty());
+    }
+
+    #[test]
+    fn old_chat_strips_gain_cleanup_and_a_chosen_off_stays_off() {
+        assert!(Config::default().channels[1].cleanup.enabled);
+        assert!(Config::default().channels[1].cleanup.denoise > 0.0);
+        assert!(!Config::default().channels[0].cleanup.enabled);
+        assert!(Config::default().channels[1].cleanup.lowpass_hz >= 19_000.0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, r#"{ "version": 6 }"#).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.channels[1].cleanup.enabled);
+        assert!(loaded.channels[1].cleanup.denoise > 0.4);
+        assert!(!loaded.channels[0].cleanup.enabled);
+        assert_eq!(loaded.mic.voice.mode, keel_dsp::VoiceMode::Off);
+
+        fs::write(
+            &path,
+            r#"{ "version": 7, "channels": [ {}, { "cleanup": { "enabled": false, "denoise": 0.0, "dereverb": 0.0 } }, {}, {} ] }"#,
+        )
+        .unwrap();
+        let chosen = Config::load(&path).unwrap();
+        assert!(!chosen.channels[1].cleanup.enabled);
+        assert_eq!(chosen.channels[1].cleanup.denoise, 0.0);
     }
 
     #[test]
