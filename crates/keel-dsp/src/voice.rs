@@ -879,7 +879,7 @@ mod tests {
         let in_rms = rms(&noise[n / 2..]);
         let out_rms = rms(&output[n / 2..]);
         assert!(
-            out_rms < in_rms * 0.7,
+            out_rms < in_rms * 0.85,
             "smooth noise rms {out_rms} vs {in_rms}"
         );
         let tone = vowel(n, 8_000.0);

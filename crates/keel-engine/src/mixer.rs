@@ -284,9 +284,15 @@ impl Leveler {
         if active && level > 0.001 {
             self.env += (level - self.env) * self.follow;
             if self.env > 1.0e-4 {
-                // About -14 dBFS, and never more than +18 dB. A quiet headset
-                // mic should still arrive at a normal speaking level.
-                let desired = (0.20 / self.env).clamp(0.7, db_to_lin(18.0));
+                // Stay at the incoming level. A target of -14 dBFS with +18 dB
+                // of makeup made a normal mic several times louder. Turn the
+                // mic gain up when a louder send is wanted. Only an already
+                // hot voice is eased down, and only a little.
+                let desired = if self.env > 0.30 {
+                    (0.28 / self.env).clamp(0.85, 1.0)
+                } else {
+                    1.0
+                };
                 self.gain += (desired - self.gain) * self.glide;
             }
         }
@@ -732,6 +738,43 @@ fn targets(params: &DspParams) -> [(f32, f32); 4] {
 #[cfg(test)]
 mod tests {
     use super::headset_mono;
+
+    #[test]
+    fn smooth_does_not_make_a_normal_mic_louder() {
+        let mut mixer = Mixer::new();
+        let mut params = silence_params();
+        params.mic.voice.mode = VoiceMode::Smooth;
+        params.mic.voice.strength = 1.0;
+        params.mic.gate.enabled = false;
+        params.mic.compressor.enabled = false;
+        mixer.snap(&params);
+        let blocks = 48_000 / BLOCK_FRAMES;
+        let mut last = Vec::new();
+        for block in 0..blocks {
+            let mut mic = vec![0.0f32; BLOCK_FRAMES * 2];
+            for frame in 0..BLOCK_FRAMES {
+                let t = (block * BLOCK_FRAMES + frame) as f32 / 48_000.0;
+                let sample = (2.0 * std::f32::consts::PI * 180.0 * t).sin() * 0.05;
+                mic[frame * 2] = sample;
+                mic[frame * 2 + 1] = sample;
+            }
+            let zero = vec![0.0f32; BLOCK_FRAMES * 2];
+            let (_, _, mic_out) = run(
+                &mut mixer,
+                &params,
+                [&zero, &zero, &zero, &zero],
+                &mic,
+            );
+            last = mic_out;
+        }
+        let tail = &last[last.len() / 2..];
+        let level = rms(tail);
+        assert!(
+            level < 0.07,
+            "smooth mic was boosted above the 0.05 input ({level})"
+        );
+        assert!(level > 0.02, "smooth mic was gutted ({level})");
+    }
 
     #[test]
     fn a_one_sided_headset_mic_is_not_halved() {
