@@ -17,7 +17,7 @@ On Linux, with PipeWire and its Pulse compatibility service:
 - A microphone chain: a local voice cleaner, a noise gate, a compressor, and an equalizer. The cleaned signal is exposed as **Keel Microphone**. The mixed channels are also exposed as **Keel Stream Mix**, and each channel has a feed a capture tool can record on its own.
 - Opens from a login entry, if you turn that on. Settings live in one JSON file.
 
-On Windows the same window builds and the same settings file works. Keel captures each managed program, runs the mixer, and plays the result to the headphones you select. It does not create new devices. A second, untreated copy of a program can still be heard unless you mute it in the window or move it onto a virtual cable you installed yourself. A microphone other programs can select needs that same kind of cable. Details, including what was not run on a Windows machine here, are in [docs/WINDOWS-AUDIO.md](docs/WINDOWS-AUDIO.md).
+On Windows the same window builds and the same settings file works. Sidewinder captures each managed program, runs the mixer, and plays the result to the headphones you select. Game, Chat, Media, Aux, and a Sidewinder microphone appear in Windows only after a driver Microsoft has signed is installed. That signed driver is not in the download yet, and the installer will not ask you to turn off Secure Boot. Until then, a second untreated copy of a program can still be heard unless you mute it in the window or move it onto a virtual cable you installed yourself, and Discord has no Sidewinder microphone to select. Details are in [docs/WINDOWS-AUDIO.md](docs/WINDOWS-AUDIO.md) and [driver/windows/README.md](driver/windows/README.md).
 
 ## Voice cleaning
 

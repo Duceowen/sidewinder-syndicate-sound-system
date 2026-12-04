@@ -450,7 +450,9 @@ pub struct LoginEntries {
 /// is not filled in, and a registered entry is not deleted, just because the
 /// settings file disagrees. The legacy name is always removed. If it was the
 /// only entry, the current executable is registered so login does not stop
-/// launching the program.
+/// launching the program. An entry that already launches this same executable
+/// without `--background` is rewritten so login does not open a window that
+/// quitting would close.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginReconcile {
     pub enabled: bool,
@@ -469,16 +471,21 @@ pub fn reconcile_login(entries: &LoginEntries, current_exe: &str) -> LoginReconc
             .legacy
             .as_ref()
             .is_some_and(|value| !value.trim().is_empty());
-    let install_current = if entries
+    let bare = entries
         .current
         .as_ref()
-        .is_none_or(|value| value.trim().is_empty())
+        .is_none_or(|value| value.trim().is_empty());
+    let legacy_only = bare
         && entries
             .legacy
             .as_ref()
-            .is_some_and(|value| !value.trim().is_empty())
-    {
-        Some(quote_login_command(current_exe))
+            .is_some_and(|value| !value.trim().is_empty());
+    let refresh_background = entries
+        .current
+        .as_ref()
+        .is_some_and(|value| launches_this_exe(value, current_exe) && !value.contains("--background"));
+    let install_current = if legacy_only || refresh_background {
+        Some(login_launch_command(current_exe))
     } else {
         None
     };
@@ -500,6 +507,79 @@ pub fn quote_login_command(exe: &str) -> String {
     } else {
         exe.to_string()
     }
+}
+
+/// Login starts the program without a window. A later launch brings that
+/// window forward. The program keeps running if the hidden window is closed.
+pub fn login_launch_command(exe: &str) -> String {
+    format!("{} --background", quote_login_command(exe))
+}
+
+fn launches_this_exe(command: &str, exe: &str) -> bool {
+    let command = command.trim().trim_matches('"').trim_end_matches(" --background").trim().trim_matches('"');
+    let exe = exe.trim().trim_matches('"');
+    command == exe
+}
+
+pub const SIDEWINDER_CHANNELS: [&str; 4] = [
+    "Sidewinder Game",
+    "Sidewinder Chat",
+    "Sidewinder Media",
+    "Sidewinder Aux",
+];
+
+pub const SIDEWINDER_MICROPHONE: &str = "Sidewinder Microphone";
+
+/// Playback device for one of our channels, if `name` is one.
+pub fn sidewinder_channel(name: &str) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    if !lower.contains("sidewinder") {
+        return None;
+    }
+    SIDEWINDER_CHANNELS
+        .iter()
+        .position(|label| lower.contains(&label.to_ascii_lowercase()))
+}
+
+/// Capture or playback side of our virtual microphone.
+pub fn is_sidewinder_microphone(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains(&SIDEWINDER_MICROPHONE.to_ascii_lowercase())
+}
+
+pub fn is_sidewinder_device(name: &str) -> bool {
+    sidewinder_channel(name).is_some() || is_sidewinder_microphone(name)
+}
+
+/// Shared-memory layout a future virtual-microphone driver reads.
+/// The app publishes the cleaned microphone here. Nothing in user mode can
+/// turn this into a device Discord can select.
+pub const VIRTUAL_MIC_MAGIC: u32 = 0x5357_5641;
+pub const VIRTUAL_MIC_VERSION: u32 = 1;
+pub const VIRTUAL_MIC_CAPACITY: usize = 48_000 * 2;
+
+pub fn virtual_mic_map_bytes() -> usize {
+    16 + VIRTUAL_MIC_CAPACITY * 4
+}
+
+/// Append interleaved f32 samples to the ring. Returns the new write index.
+pub fn publish_virtual_mic(bytes: &mut [u8], write_sample: u32, interleaved: &[f32]) -> u32 {
+    if bytes.len() < virtual_mic_map_bytes() {
+        return write_sample;
+    }
+    bytes[0..4].copy_from_slice(&VIRTUAL_MIC_MAGIC.to_le_bytes());
+    bytes[4..8].copy_from_slice(&VIRTUAL_MIC_VERSION.to_le_bytes());
+    bytes[12..16].copy_from_slice(&(VIRTUAL_MIC_CAPACITY as u32).to_le_bytes());
+    let mut cursor = write_sample as usize % VIRTUAL_MIC_CAPACITY;
+    let samples = &mut bytes[16..];
+    for sample in interleaved {
+        let start = cursor * 4;
+        samples[start..start + 4].copy_from_slice(&sample.to_le_bytes());
+        cursor = (cursor + 1) % VIRTUAL_MIC_CAPACITY;
+    }
+    let next = cursor as u32;
+    bytes[8..12].copy_from_slice(&next.to_le_bytes());
+    next
 }
 
 /// Two seconds of stereo microphone audio for the test button.
@@ -653,6 +733,21 @@ mod tests {
         assert!(!looks_like_user_cable("Streaming Speakers"));
         assert!(!looks_like_user_cable("Something Virtual Audio Device"));
         assert!(!looks_like_user_cable("Headphones (Realtek)"));
+        assert_eq!(
+            sidewinder_channel("Speakers (Sidewinder Game)"),
+            Some(0)
+        );
+        assert_eq!(sidewinder_channel("Sidewinder Chat"), Some(1));
+        assert!(is_sidewinder_microphone(
+            "Microphone (Sidewinder Microphone)"
+        ));
+        assert!(sidewinder_channel("Microphone (Streaming Microphone)").is_none());
+        assert!(!is_sidewinder_microphone("Streaming Microphone"));
+        let mut map = vec![0u8; virtual_mic_map_bytes()];
+        let next = publish_virtual_mic(&mut map, 0, &[0.5, -0.25]);
+        assert_eq!(next, 2);
+        assert_eq!(u32::from_le_bytes(map[0..4].try_into().unwrap()), VIRTUAL_MIC_MAGIC);
+        assert_eq!(u32::from_le_bytes(map[8..12].try_into().unwrap()), 2);
     }
 
     #[test]
@@ -929,7 +1024,18 @@ mod tests {
         );
         assert!(current_only.enabled);
         assert!(!current_only.remove_legacy);
-        assert!(current_only.install_current.is_none());
+        assert_eq!(
+            current_only.install_current.as_deref(),
+            Some(format!("{exe} --background").as_str())
+        );
+        let already = reconcile_login(
+            &LoginEntries {
+                current: Some(format!("{exe} --background")),
+                legacy: None,
+            },
+            exe,
+        );
+        assert!(already.install_current.is_none());
 
         let legacy_only = reconcile_login(
             &LoginEntries {
@@ -942,7 +1048,10 @@ mod tests {
         );
         assert!(legacy_only.enabled);
         assert!(legacy_only.remove_legacy);
-        assert_eq!(legacy_only.install_current.as_deref(), Some(exe));
+        assert_eq!(
+            legacy_only.install_current.as_deref(),
+            Some(format!("{exe} --background").as_str())
+        );
 
         let both = reconcile_login(
             &LoginEntries {
@@ -956,7 +1065,6 @@ mod tests {
         assert!(both.install_current.is_none());
     }
 
-    #[test]
     #[test]
     fn mic_test_records_then_plays_into_the_headphones_only() {
         let test = MicTest::new();

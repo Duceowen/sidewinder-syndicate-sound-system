@@ -58,6 +58,9 @@ pub struct KeelApp {
     defaults_applied: bool,
     tray: Option<TrayState>,
     allow_close: bool,
+    /// Started from the login entry. Closing the window hides it instead of quitting.
+    stay_running: bool,
+    sidewinder_bound: bool,
     nav: NavPage,
     tab: usize,
     /// Channel index whose "Add app" dialog is open.
@@ -107,10 +110,9 @@ impl KeelApp {
             snap: Snapshot::default(), preview: [false; 4], themes, i18n,
             eq: None, band: 0, dirty: None, egg_clicks: 0, egg_until: None,
             levels: [0.0; 6], wizard_step: 0, defaults_applied: false, tray,
-            allow_close: false, nav: NavPage::Mixer, tab: 0, add_app: None, add_app_text: String::new(),
+            allow_close: false, stay_running: _background, sidewinder_bound: false, nav: NavPage::Mixer, tab: 0, add_app: None, add_app_text: String::new(),
         };
         theme::apply(&ctx.egui_ctx, &app.colors());
-        let _ = _background;
         app
     }
 
@@ -260,7 +262,7 @@ impl eframe::App for KeelApp {
         self.poll_update();
         self.poll_tray(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.config.minimize_on_close && !self.allow_close {
+            if (self.config.minimize_on_close || self.stay_running) && !self.allow_close {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
@@ -1007,7 +1009,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
             } else if ready {
                 (self.t("mic.cable.pick"), colors.warning)
             } else {
-                (self.t("mic.cable.missing"), colors.warning)
+                (self.t("mic.driver.blocked"), colors.warning)
             };
             ui.add_space(6.0);
             ui.label(RichText::new(text).size(13.0).color(color));
@@ -1447,6 +1449,7 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
     fn apply_device_defaults(&mut self) {
         if self.defaults_applied || self.snap.outputs.is_empty() { return; }
         self.prefer_game_headphones();
+        self.adopt_sidewinder_devices();
         // Never auto-select a silent sink. That legacy path mutes apps and
         // made browser/game audio disappear when process loopback supplied
         // silence. The person must choose a sink explicitly now.
@@ -1465,6 +1468,36 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
         }
         let changed = self.snap.saved_console != self.config.saved_console || self.snap.saved_multimedia != self.config.saved_multimedia || self.snap.saved_comms_playback != self.config.saved_comms_playback || self.snap.saved_comms_capture != self.config.saved_comms_capture;
         if changed && (!self.snap.saved_console.is_empty() || !self.snap.saved_multimedia.is_empty()) { self.config.saved_console = self.snap.saved_console.clone(); self.config.saved_multimedia = self.snap.saved_multimedia.clone(); self.config.saved_comms_playback = self.snap.saved_comms_playback.clone(); self.config.saved_comms_capture = self.snap.saved_comms_capture.clone(); self.dirty = Some(Instant::now()); }
+    }
+
+    fn adopt_sidewinder_devices(&mut self) {
+        if self.sidewinder_bound || self.snap.outputs.is_empty() {
+            return;
+        }
+        self.sidewinder_bound = true;
+        let mut changed = false;
+        for (index, device) in self.snap.outputs.iter().enumerate() {
+            let _ = index;
+            if let Some(channel) = keel_backend::sidewinder_channel(&device.description)
+                .or_else(|| keel_backend::sidewinder_channel(&device.name))
+            {
+                if self.config.channels[channel].output_device.is_empty() {
+                    self.config.channels[channel].output_device = device.name.clone();
+                    changed = true;
+                }
+            }
+            if self.config.windows_mic_cable.is_empty()
+                && (keel_backend::is_sidewinder_microphone(&device.description)
+                    || keel_backend::is_sidewinder_microphone(&device.name))
+                && keel_backend::sidewinder_channel(&device.description).is_none()
+            {
+                self.config.windows_mic_cable = device.name.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.push();
+        }
     }
 
     fn prefer_game_headphones(&mut self) {

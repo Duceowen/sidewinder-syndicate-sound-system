@@ -1,19 +1,20 @@
-# Windows audio without a driver we ship
+# Windows audio
 
-Keel on Linux creates its own speakers. Windows will not let an ordinary program do that. This note is the path we actually take, what the code does, and what still needs an endpoint that already exists.
+Sidewinder on Linux creates its own speakers and a microphone. Windows will not let an ordinary program do that. This note is what the program does today, and what is still waiting on a driver Microsoft has signed.
 
 The Windows code has been cross-compiled for `x86_64-pc-windows-msvc` and it compiles in CI. It has not been run on a Windows machine from this repository. Where a behavior depends on a particular Windows build, the text says so.
 
-## Recommended path
+## What ships today
 
-Ship the user-mode mixer. Do not ship a kernel driver, and do not redistribute someone else's signed driver.
+The mixer is user mode. The virtual devices are specified, and the installer refuses to load anything Microsoft has not signed. A signed driver is not in the tree yet. See `driver/windows/README.md`.
 
-1. Capture each program Keel is managing with per-process loopback.
+1. Capture each program Sidewinder is managing with per-process loopback.
 2. Run the same mixer as Linux (volume, equalizer, balance, microphone chain).
 3. Play the headphone mix to the real headset the user picked.
-4. If the user wants a single copy, or a microphone other programs can select, use a virtual cable they installed themselves. Keel can point programs at that cable and can play the cleaned microphone into it. Keel does not download the cable and does not include it in the zip.
+4. When Sidewinder Game, Chat, Media, Aux, or Sidewinder Microphone are present, empty channel outputs and an empty virtual-microphone setting are filled with them.
+5. Until those devices exist, a virtual cable the user installed themselves still works. Sidewinder does not download a cable and does not include one in the zip.
 
-That is worse than four real virtual speakers in two ways: latency is shared-mode latency, and a capture tool cannot select "Keel Game" unless a cable exists. It is the path that ships without a signed driver, without asking the user to turn off Windows security, and without putting kernel code next to a game.
+A stock PC therefore has no Sidewinder microphone for Discord to select. The program does not ask anyone to turn on test signing or to turn off Secure Boot.
 
 ## What works in this tree
 
@@ -22,8 +23,8 @@ That is worse than four real virtual speakers in two ways: latency is shared-mod
 - List render and capture endpoints. The combo stores the MMDevice id. An empty output means the default render device.
 - One capture thread per managed process: `AudioClient::new_application_loopback_client` (WASAPI process loopback, `AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`), 48 kHz stereo float, shared mode, event driven, a 20 ms buffer, with the format converter on. The process tree is included.
 - Mix those captures in the shared engine and write the headphone block to a shared-mode render client on the selected device. The block is 256 frames, the same as Linux.
-- Optional: mute that process's own session with `ISimpleAudioVolume`, the same control as the system volume mixer. The window checkbox defaults to on. Keel remembers what it muted and unmutes on exit. Turning the checkbox off unmutes as well.
-- Optional: point that process at an existing render endpoint with `Windows.Media.Internal.AudioPolicyConfig`. The window calls this "Move apps to". Clearing it removes an override Keel itself set.
+- Optional: mute that process's own session with `ISimpleAudioVolume`, the same control as the system volume mixer. The window checkbox defaults to on. Sidewinder remembers what it muted and unmutes on exit. Turning the checkbox off unmutes as well.
+- Optional: point that process at an existing render endpoint with `Windows.Media.Internal.AudioPolicyConfig`. The window calls this "Move apps to". Clearing it removes an override Sidewinder itself set.
 - Optional: play the cleaned microphone into a playback device the user named. Other programs then record the capture side of that device, if the device has one.
 - Capture the selected microphone (or the default one) and run it through the same voice chain. The meter shows the cleaned signal. Other programs hear it only if "Virtual microphone" points at a cable.
 - The same settings file and the same "start when I log in" Run key as before.
@@ -33,15 +34,15 @@ A program set to Direct is not captured. Unassigned programs go to Game when tha
 
 ## Silent sink
 
-Process loopback (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) is aimed at a process, not at an endpoint. The capture is the audio that process submits, whichever playback device it is pointed at. Moving that process onto a different render endpoint with the per-app policy therefore takes the untreated copy off the headset without taking it out of the capture. Keel plays the processed mix to the headphones and puts the per-app route back on exit.
+Process loopback (`AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK`) is aimed at a process, not at an endpoint. The capture is the audio that process submits, whichever playback device it is pointed at. Moving that process onto a different render endpoint with the per-app policy therefore takes the untreated copy off the headset without taking it out of the capture. Sidewinder plays the processed mix to the headphones and puts the per-app route back on exit.
 
-That is the default on Windows when no virtual cable is installed: Keel picks an endpoint you are unlikely to be listening to (a monitor output, or a streaming endpoint) and offers it as **Sink device (silent)**. A normal speaker or DAC is not chosen for you, so it stays free for a channel such as Aux. A software endpoint that disappears when another program quits is not treated as a cable and is not used as this sink. A monitor that has speakers of its own will still play. The policy call is undocumented and can fail until the program has an audio session.
+That is the default on Windows when no virtual cable is installed: Sidewinder picks an endpoint you are unlikely to be listening to (a monitor output, or a streaming endpoint) and offers it as **Sink device (silent)**. A normal speaker or DAC is not chosen for you, so it stays free for a channel such as Aux. A software endpoint that disappears when another program quits is not treated as a cable and is not used as this sink. A monitor that has speakers of its own will still play. The policy call is undocumented and can fail until the program has an audio session.
 
-`keel.exe` is a Windows GUI program. Starting it does not open a console, and Keel does not launch child processes. The log stays in `%LOCALAPPDATA%\Keel\logs\keel.log`. `keel.exe --console` allocates a console for debugging.
+`keel.exe` is a Windows GUI program. Starting it does not open a console, and Sidewinder does not launch child processes. The log stays in `%LOCALAPPDATA%\Keel\logs\keel.log`. `keel.exe --console` allocates a console for debugging.
 
-A call app's notification and push-to-talk sounds are often a second session, sometimes on a different device, and often only a few dozen milliseconds long. Keel watches every process of a call app, not only the one with a session on the default output, and it does not mute those sessions. Chat does not fade in, so that short sound is not ramped away. A new session from a captured process is logged as `new session from …`.
+A call app's notification and push-to-talk sounds are often a second session, sometimes on a different device, and often only a few dozen milliseconds long. Sidewinder watches every process of a call app, not only the one with a session on the default output, and it does not mute those sessions. Chat does not fade in, so that short sound is not ramped away. A new session from a captured process is logged as `new session from …`.
 
-Call apps (Discord, Teams, TeamSpeak, Zoom, Slack, Mumble, and the others in that list) are captured but not moved. Their own output, microphone, and noise suppression stay as the app set them. The Chat section asks who cleans the microphone for each of those apps. The recommended answer leaves the app's processing on. Choosing Keel's chain turns on the cleaned microphone and shows the steps for that app. Keel does not write the app's settings and does not drive its window. The only check it can make is which capture device that process has opened, and it shows a green line when that device is the one the cleaned mic is playing into.
+Call apps (Discord, Teams, TeamSpeak, Zoom, Slack, Mumble, and the others in that list) are captured but not moved. Their own output, microphone, and noise suppression stay as the app set them. The Chat section asks who cleans the microphone for each of those apps. The recommended answer leaves the app's processing on. Choosing Sidewinder's chain turns on the cleaned microphone and shows the steps for that app. Sidewinder does not write the app's settings and does not drive its window. The only check it can make is which capture device that process has opened, and it shows a green line when that device is the one the cleaned mic is playing into.
 
 **Set as Windows default** is the only control that changes Windows' own playback or communications devices. Playback (console and multimedia) is pointed at the silent sink, not at the headphones. Communications devices change only because that button was used. Quitting puts the previous devices back.
 
@@ -50,9 +51,9 @@ Call apps (Discord, Teams, TeamSpeak, Zoom, Slack, Mumble, and the others in tha
 A normal program cannot create a render endpoint or a capture endpoint. These stay out of reach until a driver, installed by the user or (later, separately) signed by us, creates them:
 
 - Four outputs other programs can select by name (Game, Chat, Media, Aux).
-- A capture endpoint for the cleaned microphone. Playing into a cable's playback side is the workaround. There is no workaround when no cable is installed: the cleaned microphone stays inside Keel.
+- A capture endpoint for the cleaned microphone. Playing into a cable's playback side is the workaround. There is no workaround when no cable is installed: the cleaned microphone stays inside Sidewinder.
 - A post-equalizer device a capture tool can record per channel. See the OBS section.
-- A guaranteed single copy of each program. Process loopback does not detach the program from the device it is already using. Mute is the user-mode attempt. Moving the program onto a cable is the reliable one. Both are offered. Mute-versus-loopback has not been verified on hardware: on some builds, muting the session also silences the loopback. The checkbox hint says to turn mute off if a program goes silent in Keel too.
+- A guaranteed single copy of each program. Process loopback does not detach the program from the device it is already using. Mute is the user-mode attempt. Moving the program onto a cable is the reliable one. Both are offered. Mute-versus-loopback has not been verified on hardware: on some builds, muting the session also silences the loopback. The checkbox hint says to turn mute off if a program goes silent in Sidewinder too.
 
 Passing a null device id to the policy class does not reliably mute a program. It tends to fall back to the system default. That is why mute is a separate call.
 
@@ -70,13 +71,13 @@ The class is undocumented. A Windows update can move the slot or the id. The fai
 
 A cable is useful exactly because it is an endpoint we did not have to sign. The window lists every render device. A name that looks like a cable gets a banner so the user knows which combos to set. Detection is a name check only. Nothing is downloaded.
 
-**VB-CABLE (VB-Audio).** Closed freeware. The publisher's terms are a personal-use donation license, not a free-software license, and they do not allow us to bundle the driver in a GPL program. A user may install it themselves. Keel will see the device and can use it. We do not ship the installer, the driver, or a download link that pulls it in at build time.
+**VB-CABLE (VB-Audio).** Closed freeware. The publisher's terms are a personal-use donation license, not a free-software license, and they do not allow us to bundle the driver in a GPL program. A user may install it themselves. Sidewinder will see the device and can use it. We do not ship the installer, the driver, or a download link that pulls it in at build time.
 
 **Virtual Audio Driver (VirtualDrivers / MikeTheTech).** The source is MIT. MIT covers that source. It does not cover a binary somebody else signed, and building it ourselves still means a WHCP submission (see the last section). We do not vendor the source and we do not redistribute a third-party signed build.
 
 **Scream.** A virtual speaker that sends audio out as network RTP. It is not a local cable, and the extra hop is the wrong shape for a mixer that is trying to stay close to the headset. Not a candidate.
 
-**Steam Streaming Speakers, and the SteamVR virtual device.** They exist while Steam streaming or VR is running. They are not a general-purpose device a user can rely on for a normal session. Not a candidate. Keel does not depend on Steam.
+**Steam Streaming Speakers, and the SteamVR virtual device.** They exist while Steam streaming or VR is running. They are not a general-purpose device a user can rely on for a normal session. Not a candidate. Sidewinder does not depend on Steam.
 
 Any other cable the user installs (a hardware loopback, a tool they already trust) works the same way: pick it in "Move apps to" and, if it has a recording side, in "Virtual microphone".
 
@@ -86,17 +87,19 @@ An Audio Processing Object is a signed component that loads inside the Windows a
 
 ## OBS and other capture tools
 
-OBS Application Audio Capture uses the same process-loopback API. Pointed at a game, it hears that game **before** Keel's volume and equalizer, because the loopback is the game's render, not Keel's mix.
+OBS Application Audio Capture uses the same process-loopback API. Pointed at a game, it hears that game **before** Sidewinder's volume and equalizer, because the loopback is the game's render, not Sidewinder's mix.
 
-Pointed at Keel itself, it hears what Keel is rendering. When Keel is only playing the headphone mix, that is the post-equalizer mix. When Keel is also playing the cleaned microphone into a cable, both renders belong to the same process and a process loopback may sum them. That interaction has not been measured here. Treat "capture Keel" as the post-EQ mix only when the virtual-microphone output is off.
+Pointed at Sidewinder itself, it hears what Sidewinder is rendering. When Sidewinder is only playing the headphone mix, that is the post-equalizer mix. When Sidewinder is also playing the cleaned microphone into a cable, both renders belong to the same process and a process loopback may sum them. That interaction has not been measured here. Treat "capture Sidewinder" as the post-EQ mix only when the virtual-microphone output is off.
 
-A clean per-channel feed after EQ, the thing Linux exposes as `keel_game_feed` and the rest, still needs either a playback endpoint per channel or a future OBS plugin that reads Keel's mix directly. A plugin is the user-mode way to get there without a driver. It is not in this tree. Until it exists, the practical choices are: OBS Application Audio Capture on the game (pre-EQ), OBS Application Audio Capture on Keel (the mixed result, with the caveat above), or a cable the user installed and that Keel renders into.
+A clean per-channel feed after EQ, the thing Linux exposes as `keel_game_feed` and the rest, still needs either a playback endpoint per channel or a future OBS plugin that reads Sidewinder's mix directly. A plugin is the user-mode way to get there without a driver. It is not in this tree. Until it exists, the practical choices are: OBS Application Audio Capture on the game (pre-EQ), OBS Application Audio Capture on Sidewinder (the mixed result, with the caveat above), or a cable the user installed and that Sidewinder renders into.
 
 ## Virtual microphone
 
-This is the hardest piece, and user mode does not solve it alone. A microphone other programs can select is a capture endpoint. Creating one is a driver.
+A microphone other programs can select is a capture endpoint. Creating one is a driver. A user-mode filter on an existing device does not add Sidewinder Game or Sidewinder Microphone to the list.
 
-The workaround in the window is "Virtual microphone": Keel opens a render stream to the device you pick and writes the cleaned microphone there. You then select that device's recording side in the other program. VB-CABLE and similar tools expose exactly that pair (a playback side and a recording side). With the combo left empty, the meter still moves and no other program can hear the cleaned mic.
+While Sidewinder is running it publishes the cleaned microphone in a shared section named `Local\Sidewinder.VirtualMic.v1`. That is the feed a signed driver would play out of Sidewinder Microphone. The section itself is not a device Discord can select.
+
+Until that driver is installed, "Virtual microphone" in the window opens a render stream to a device you already have and writes the cleaned microphone there. You then select that device's recording side in the other program. A cable you installed exposes that pair. With the setting left empty, the meter still moves and no other program can hear the cleaned mic. A streaming device that happens to be named like a microphone is not treated as this cable.
 
 ## Latency, CPU, anti-cheat
 
@@ -104,11 +107,13 @@ The workaround in the window is "Virtual microphone": Keel opens a render stream
 
 **CPU.** One capture thread per managed process, plus the mixer thread, plus the voice model on the microphone. A game, a voice chat, and a browser is the shape this is aimed at. Dozens of loopback clients cost more than one driver graph. The converter is on, so a program that renders at another rate does not have to match.
 
-**Anti-cheat.** Keel does not inject, does not hook a game, and does not load a kernel driver. The session list and the mute are the same APIs as the volume mixer. Process loopback is the same API family as OBS. The per-app endpoint call is undocumented but it is a per-process setting, not code in the game. That is as friendly as this job gets, and it is not a promise: a game can still object to its output device being changed. A driver we shipped would be a worse conversation with anti-cheat, not a better one.
+**Anti-cheat.** The user-mode mixer does not inject, does not hook a game, and does not load a kernel driver. The session list and the mute are the same APIs as the volume mixer. Process loopback is the same API family as OBS. The per-app endpoint call is undocumented but it is a per-process setting, not code in the game. A game can still object to its output device being changed. A kernel audio driver is a sharper conversation with anti-cheat than process loopback, which is one reason the unsigned path is not used as a shortcut.
 
-## Only if we later ship our own driver
+## Our own virtual devices
 
-This is not the plan. It is here so a later decision does not have to rediscover it.
+The product decision is to ship Sidewinder Game, Sidewinder Chat, Sidewinder Media, Sidewinder Aux, and Sidewinder Microphone, the same roles Linux already exposes. The installer is `driver/windows/install.ps1`. It runs only when a catalog Microsoft signed is next to an INF. It does not enable test signing.
+
+A kernel audio driver on a normal PC has to be signed by Microsoft. User-mode signing does not make it load. The audio class extension that creates endpoints is a kernel driver. Microsoft's sample virtual-audio driver is under the Microsoft Public License, which is not compatible with GPL-3.0-or-later, so that sample is not copied into this repository.
 
 A kernel driver on a normal PC has to be signed in a way Windows trusts. Test-signing is for a lab machine with Secure Boot off. It is not a release.
 
@@ -128,6 +133,8 @@ Read that as: an attestation-only driver may load while a machine is still in au
 - Attestation: `https://learn.microsoft.com/en-us/windows-hardware/drivers/dashboard/code-signing-attestation`
 - Windows Driver Policy (April 2026, with a July 2026 follow-up on how an admin disables it): the Microsoft Support article "The Windows Driver Policy"
 
-The lab kit's audio tests were written for hardware. A software-only cable may not have a clean playlist. That is an unknown. Microsoft's SysVAD sample is the usual starting point. This repository does not copy it. The sample's license has to be read before any of that code is brought in, and a built copy still has to be signed.
+The lab kit's audio tests were written for hardware. A software-only cable may not have a clean playlist. That is an unknown.
 
-`keel-engine` already names the channels and does the mixing. A future driver would only have to create endpoints. The mixer and the settings file stay.
+Paying for an extended-validation certificate is not the plan for the person using Sidewinder. The free route is an open-source signing program that already holds that certificate and submits the driver for Microsoft attestation. The program that offers this is not taking new applications (it reports a backlog) and it asks for months of public project history before it will sign. SignPath Foundation's free signing does not produce a kernel driver Windows will load. Until one of those routes actually returns a signed catalog, `install.ps1` exits without changing the PC, and Discord has no Sidewinder microphone.
+
+`keel-engine` already names the channels and does the mixing. The driver only has to create the endpoints and read `Local\Sidewinder.VirtualMic.v1` for the microphone. The mixer and the settings file stay. The settings folder remains `%APPDATA%\Keel` and the log remains `keel.log` so existing installs keep working. The program people launch is still the same binary.
