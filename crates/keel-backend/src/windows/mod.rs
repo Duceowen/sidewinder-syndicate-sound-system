@@ -529,22 +529,55 @@ fn clear_restore_state() {
     let _ = std::fs::remove_file(restore_path());
 }
 
-pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
-    use winreg::enums::*;
+fn login_run_key() -> Result<winreg::RegKey, String> {
+    use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (key, _) = hkcu
         .create_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run")
         .map_err(|err| err.to_string())?;
-    let _ = key.delete_value("Keel");
+    Ok(key)
+}
+
+fn read_login_value(key: &winreg::RegKey, name: &str) -> Option<String> {
+    key.get_value::<String, _>(name).ok()
+}
+
+/// Register or remove the login entry. On registers this process's executable.
+/// Off removes both the current name and the older one.
+pub fn set_start_on_login(enabled: bool) -> Result<(), String> {
+    let key = login_run_key()?;
+    let _ = key.delete_value(crate::winplan::LOGIN_NAME_LEGACY);
     if enabled {
         let exe = std::env::current_exe().map_err(|err| err.to_string())?;
-        key.set_value("Sidewinder", &exe.display().to_string())
+        let command = crate::winplan::quote_login_command(&exe.display().to_string());
+        key.set_value(crate::winplan::LOGIN_NAME_CURRENT, &command)
             .map_err(|err| err.to_string())?;
     } else {
-        let _ = key.delete_value("Sidewinder");
+        let _ = key.delete_value(crate::winplan::LOGIN_NAME_CURRENT);
     }
     Ok(())
+}
+
+/// Read the login entry, drop the legacy name, and report whether startup is
+/// actually on. Does not create an entry that was not there, and does not
+/// delete a current entry just because the settings file says otherwise.
+pub fn reconcile_login_startup() -> Result<bool, String> {
+    let key = login_run_key()?;
+    let entries = crate::winplan::LoginEntries {
+        current: read_login_value(&key, crate::winplan::LOGIN_NAME_CURRENT),
+        legacy: read_login_value(&key, crate::winplan::LOGIN_NAME_LEGACY),
+    };
+    let exe = std::env::current_exe().map_err(|err| err.to_string())?;
+    let plan = crate::winplan::reconcile_login(&entries, &exe.display().to_string());
+    if plan.remove_legacy {
+        let _ = key.delete_value(crate::winplan::LOGIN_NAME_LEGACY);
+    }
+    if let Some(command) = plan.install_current {
+        key.set_value(crate::winplan::LOGIN_NAME_CURRENT, &command)
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(plan.enabled)
 }
 
 #[derive(Clone, PartialEq)]

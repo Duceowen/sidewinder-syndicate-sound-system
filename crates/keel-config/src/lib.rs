@@ -1183,7 +1183,7 @@ fn home_dir() -> PathBuf {
     PathBuf::from(".")
 }
 
-/// Stops a second copy of Keel from loading the same virtual devices.
+/// Stops a second copy from loading the same virtual devices.
 #[cfg(not(windows))]
 pub struct InstanceLock {
     path: PathBuf,
@@ -1192,7 +1192,11 @@ pub struct InstanceLock {
 #[cfg(windows)]
 pub struct InstanceLock {
     mutex: usize,
+    show_event: usize,
 }
+
+#[cfg(windows)]
+static SHOW_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 impl InstanceLock {
     pub fn acquire() -> Result<Self, String> {
@@ -1209,20 +1213,32 @@ impl InstanceLock {
                 fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
             }
             const ERROR_ALREADY_EXISTS: u32 = 183;
+            let show = create_show_event();
             let name: Vec<u16> = "Local\\Keel.SingleInstance.v1\0".encode_utf16().collect();
             let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
             if handle.is_null() {
+                if !show.is_null() {
+                    unsafe { CloseHandle(show) };
+                }
                 return Err(format!(
-                    "could not create the Keel single-instance lock ({:#x})",
+                    "could not create the single-instance lock ({:#x})",
                     unsafe { GetLastError() }
                 ));
             }
             if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                if !show.is_null() {
+                    unsafe {
+                        SetEvent(show);
+                        CloseHandle(show);
+                    }
+                }
                 unsafe { CloseHandle(handle) };
-                return Err("Keel is already running.".into());
+                return Err("already running".into());
             }
+            SHOW_EVENT.store(show as usize, std::sync::atomic::Ordering::Relaxed);
             Ok(Self {
                 mutex: handle as usize,
+                show_event: show as usize,
             })
         }
         #[cfg(not(windows))]
@@ -1265,6 +1281,79 @@ impl Drop for InstanceLock {
         }
         unsafe {
             CloseHandle(self.mutex as *mut core::ffi::c_void);
+            if self.show_event != 0 {
+                CloseHandle(self.show_event as *mut core::ffi::c_void);
+            }
+        }
+        SHOW_EVENT.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn create_show_event() -> *mut core::ffi::c_void {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attributes: *mut core::ffi::c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+    }
+    let name: Vec<u16> = "Local\\Sidewinder.ShowWindow.v1\0".encode_utf16().collect();
+    unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr()) }
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetEvent(handle: *mut core::ffi::c_void) -> i32;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+}
+
+/// Ask the copy that is already running to show its window.
+/// A second launch calls this and then exits.
+pub fn request_existing_window() {
+    #[cfg(windows)]
+    {
+        let handle = create_show_event();
+        if !handle.is_null() {
+            unsafe {
+                SetEvent(handle);
+                CloseHandle(handle);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let path = state_dir().join("keel.show");
+        let _ = fs::write(path, b"");
+    }
+}
+
+/// True once, when another launch asked this copy to come to the front.
+pub fn take_show_request() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
+        }
+        const WAIT_OBJECT_0: u32 = 0;
+        let handle = SHOW_EVENT.load(std::sync::atomic::Ordering::Relaxed);
+        if handle == 0 {
+            return false;
+        }
+        unsafe { WaitForSingleObject(handle as *mut core::ffi::c_void, 0) == WAIT_OBJECT_0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let path = state_dir().join("keel.show");
+        if path.is_file() {
+            let _ = fs::remove_file(path);
+            true
+        } else {
+            false
         }
     }
 }

@@ -124,8 +124,9 @@ impl ClockBuffer {
             } else {
                 delta as f64 / CLOCK_TARGET_FRAMES as f64
             };
-            let wanted = (1.0 + (error * CLOCK_DRIFT_GAIN).clamp(-CLOCK_MAX_DRIFT, CLOCK_MAX_DRIFT))
-                .clamp(1.0 - CLOCK_MAX_DRIFT, 1.0 + CLOCK_MAX_DRIFT);
+            let wanted = (1.0
+                + (error * CLOCK_DRIFT_GAIN).clamp(-CLOCK_MAX_DRIFT, CLOCK_MAX_DRIFT))
+            .clamp(1.0 - CLOCK_MAX_DRIFT, 1.0 + CLOCK_MAX_DRIFT);
             self.ratio = (self.ratio + (wanted - self.ratio) * CLOCK_DRIFT_GAIN)
                 .clamp(1.0 - CLOCK_MAX_DRIFT, 1.0 + CLOCK_MAX_DRIFT);
         } else {
@@ -428,6 +429,77 @@ pub fn wrap_render_device_id(mmdevice_id: &str) -> String {
 
 /// A device the user installed, which can hide the untreated copy of a program.
 ///
+/// Run-key / autostart name written by the current program.
+pub const LOGIN_NAME_CURRENT: &str = "Sidewinder";
+
+/// Older installs wrote this name. It is removed whenever startup is reconciled.
+pub const LOGIN_NAME_LEGACY: &str = "Keel";
+
+/// What the login entry currently says, before we touch it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoginEntries {
+    pub current: Option<String>,
+    pub legacy: Option<String>,
+}
+
+/// How to make the login entry and the checkbox tell the same story.
+///
+/// The saved checkbox follows what is already registered. An empty registry
+/// is not filled in, and a registered entry is not deleted, just because the
+/// settings file disagrees. The legacy name is always removed. If it was the
+/// only entry, the current executable is registered so login does not stop
+/// launching the program.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginReconcile {
+    pub enabled: bool,
+    pub remove_legacy: bool,
+    /// Command line to write under [`LOGIN_NAME_CURRENT`], when the legacy
+    /// name was the only reason startup was on.
+    pub install_current: Option<String>,
+}
+
+pub fn reconcile_login(entries: &LoginEntries, current_exe: &str) -> LoginReconcile {
+    let enabled = entries
+        .current
+        .as_ref()
+        .is_some_and(|value| !value.trim().is_empty())
+        || entries
+            .legacy
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty());
+    let install_current = if entries
+        .current
+        .as_ref()
+        .is_none_or(|value| value.trim().is_empty())
+        && entries
+            .legacy
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty())
+    {
+        Some(quote_login_command(current_exe))
+    } else {
+        None
+    };
+    LoginReconcile {
+        enabled,
+        remove_legacy: entries
+            .legacy
+            .as_ref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        install_current,
+    }
+}
+
+/// A Run-key command. Paths with spaces are quoted so Windows can launch them.
+pub fn quote_login_command(exe: &str) -> String {
+    let exe = exe.trim().trim_matches('"');
+    if exe.contains(' ') || exe.contains('\t') {
+        format!("\"{exe}\"")
+    } else {
+        exe.to_string()
+    }
+}
+
 /// This only recognises names. It does not download or bundle anything.
 pub fn looks_like_user_cable(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -574,8 +646,7 @@ mod tests {
         let (mut producer, consumer) = RingBuffer::new(CLOCK_REPRIME_FRAMES * 2 + 8);
         prime(&mut producer, 0.5, 0.25);
         let mut clock = ClockBuffer::new(consumer, true);
-        let mut output =
-            vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 4) * 2];
+        let mut output = vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 4) * 2];
         let written = clock.read(&mut output);
         assert!(written > 0);
         // first frame is the valid sample
@@ -591,8 +662,7 @@ mod tests {
         let (mut producer, consumer) = RingBuffer::new(CLOCK_REPRIME_FRAMES * 2 + 8);
         prime(&mut producer, 0.5, 0.25);
         let mut clock = ClockBuffer::new(consumer, true);
-        let mut output =
-            vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 2) * 2];
+        let mut output = vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 2) * 2];
         let written = clock.read(&mut output);
         assert!(written > 0);
         assert_eq!(clock.take_underruns(), 1);
@@ -631,8 +701,7 @@ mod tests {
         }
         let mut clock = ClockBuffer::new(consumer, false);
         // Drain past the prime and the fade so only the odd sample is left.
-        let mut output =
-            vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 8) * 2];
+        let mut output = vec![9.0; (CLOCK_REPRIME_FRAMES + CLOCK_TAIL_FRAMES as usize + 8) * 2];
         let written = clock.read(&mut output);
         assert!(written >= CLOCK_REPRIME_FRAMES);
 
@@ -753,5 +822,61 @@ mod tests {
         assert_eq!(pending.len(), 4_799);
         assert_eq!(pending.front(), Some(&4.0));
         assert_eq!(pending.back(), Some(&4_802.0));
+    }
+
+    #[test]
+    fn login_checkbox_follows_a_registered_entry_and_drops_the_old_name() {
+        let exe = r"C:\Users\someone\AppData\Local\Programs\Sidewinder\Sidewinder.exe";
+        let none = reconcile_login(&LoginEntries::default(), exe);
+        assert!(!none.enabled);
+        assert!(!none.remove_legacy);
+        assert!(none.install_current.is_none());
+
+        let current_only = reconcile_login(
+            &LoginEntries {
+                current: Some(exe.into()),
+                legacy: None,
+            },
+            exe,
+        );
+        assert!(current_only.enabled);
+        assert!(!current_only.remove_legacy);
+        assert!(current_only.install_current.is_none());
+
+        let legacy_only = reconcile_login(
+            &LoginEntries {
+                current: None,
+                legacy: Some(
+                    r"C:\pinokio\api\sidewinder-syndicate-sound-system\app\Sidewinder.exe".into(),
+                ),
+            },
+            exe,
+        );
+        assert!(legacy_only.enabled);
+        assert!(legacy_only.remove_legacy);
+        assert_eq!(legacy_only.install_current.as_deref(), Some(exe));
+
+        let both = reconcile_login(
+            &LoginEntries {
+                current: Some(exe.into()),
+                legacy: Some("old".into()),
+            },
+            r"C:\somewhere\else.exe",
+        );
+        assert!(both.enabled);
+        assert!(both.remove_legacy);
+        assert!(both.install_current.is_none());
+    }
+
+    #[test]
+    fn login_command_quotes_a_path_with_spaces() {
+        assert_eq!(
+            quote_login_command(r"C:\Program Files\Sidewinder\Sidewinder.exe"),
+            r#""C:\Program Files\Sidewinder\Sidewinder.exe""#
+        );
+        assert_eq!(
+            quote_login_command(r"C:\Users\someone\Sidewinder.exe"),
+            r"C:\Users\someone\Sidewinder.exe"
+        );
     }
 }

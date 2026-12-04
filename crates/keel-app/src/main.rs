@@ -45,7 +45,11 @@ Usage: Sidewinder [--background] [--console] [--headless]
     let _instance_lock = match keel_config::InstanceLock::acquire() {
         Ok(lock) => lock,
         Err(err) => {
-            log::info!("{err}");
+            if err.contains("already running") {
+                keel_config::request_existing_window();
+            } else {
+                log::error!("{err}");
+            }
             return Ok(());
         }
     };

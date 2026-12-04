@@ -76,10 +76,18 @@ struct EqEdit { channel: Option<usize> }
 impl KeelApp {
     pub fn new(ctx: &eframe::CreationContext<'_>, _background: bool) -> Self {
         let path = keel_config::config_path();
-        let config = match Config::load_or_default(&path) {
+        let mut config = match Config::load_or_default(&path) {
             Ok(config) => config,
             Err(err) => { log::error!("settings file: {err}"); Config::default() }
         };
+        if let Ok(enabled) = keel_backend::reconcile_login_startup() {
+            if config.start_on_login != enabled {
+                config.start_on_login = enabled;
+                if let Err(err) = config.save(&path) {
+                    log::error!("could not save the login setting: {err}");
+                }
+            }
+        }
         let themes = theme::load_themes();
         let mut i18n = I18n::load();
         if config.locale.is_empty() { i18n.set_locale(""); } else { i18n.set_locale(&config.locale); }
@@ -243,6 +251,11 @@ impl Drop for KeelApp {
 
 impl eframe::App for KeelApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if keel_config::take_show_request() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         self.poll_boot();
         self.poll_update();
         self.poll_tray(ctx);
@@ -1042,11 +1055,18 @@ fn strip_frame(ui: &mut Ui, colors: &Colors, width: f32, add: impl FnOnce(&mut U
             ui.horizontal(|ui| { ui.label(self.t("output")); self.device_combo(ui, true); });
             ui.label(RichText::new(self.t("sink.hint")).size(13.0).color(colors.text_muted));
             self.sink_combo(ui, "silent-sink");
+            let mut login = self.config.start_on_login;
+            if ui.checkbox(&mut login, self.t("login")).on_hover_text(self.t("login.hint")).changed() {
+                match keel_backend::set_start_on_login(login) {
+                    Ok(()) => { self.config.start_on_login = login; self.push(); }
+                    Err(err) => self.error = Some(err),
+                }
+            }
+            ui.label(RichText::new(self.t("login.hint")).size(12.0).color(colors.text_muted));
             let mut stream = self.config.stream_mix; if ui.checkbox(&mut stream, self.t("stream.on")).changed() { self.config.stream_mix = stream; self.push(); }
             let mut apply = self.config.apply_balance_to_stream; if ui.checkbox(&mut apply, self.t("stream.balance")).changed() { self.config.apply_balance_to_stream = apply; self.push(); }
             let mut route = self.config.route_unassigned_to_game; if ui.checkbox(&mut route, self.t("route.unassigned")).changed() { self.config.route_unassigned_to_game = route; self.push(); }
             let mut allow_over = self.config.allow_volume_over_100; if ui.checkbox(&mut allow_over, self.t("volume.over100")).changed() { self.config.allow_volume_over_100 = allow_over; if !allow_over { self.config.master_volume = self.config.master_volume.min(1.0); self.config.mic.volume = self.config.mic.volume.min(1.0); for c in &mut self.config.channels { c.volume = c.volume.min(1.0); } } self.push(); }
-            let mut login = self.config.start_on_login; if ui.checkbox(&mut login, self.t("login")).changed() { match keel_backend::set_start_on_login(login) { Ok(()) => { self.config.start_on_login = login; self.push(); } Err(err) => self.error = Some(err), } }
             let mut minimize = self.config.minimize_on_close; if ui.checkbox(&mut minimize, self.t("settings.close_to_tray")).changed() { self.config.minimize_on_close = minimize; self.push(); }
             ui.add_space(6.0);
             ui.label(RichText::new("Updates").size(13.0).strong().color(colors.text_muted));

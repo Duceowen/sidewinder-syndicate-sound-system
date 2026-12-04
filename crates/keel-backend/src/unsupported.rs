@@ -69,3 +69,7 @@ impl Session {
 pub fn set_start_on_login(_enabled: bool) -> Result<(), String> {
     Err("Opening on login is not implemented for this operating system.".into())
 }
+
+pub fn reconcile_login_startup() -> Result<bool, String> {
+    Err("Opening on login is not implemented for this operating system.".into())
+}
