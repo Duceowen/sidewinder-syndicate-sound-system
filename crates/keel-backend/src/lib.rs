@@ -28,8 +28,9 @@ mod windows;
 
 pub use model::{AudioDevice, HostOptions, Snapshot};
 pub use winplan::{
-    is_sidewinder_device, is_sidewinder_microphone, looks_like_user_cable, sidewinder_channel,
-    suggest_silent_sink, MicTest,
+    is_sidewinder_device, is_sidewinder_microphone, is_standard_vb_cable_playback,
+    looks_like_user_cable, preferred_vb_cable_playback, sidewinder_channel, suggest_silent_sink,
+    vb_cable_playback_rank, MicTest,
 };
 
 #[cfg(target_os = "linux")]

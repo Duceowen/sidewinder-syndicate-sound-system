@@ -713,6 +713,8 @@ impl ControlState {
             device.name == mic_cable
                 && (looks_like_user_cable(&device.description)
                     || looks_like_user_cable(&device.name)
+                    || crate::winplan::is_standard_vb_cable_playback(&device.description)
+                    || crate::winplan::is_standard_vb_cable_playback(&device.name)
                     || crate::winplan::is_sidewinder_device(&device.description)
                     || crate::winplan::is_sidewinder_device(&device.name))
         });
@@ -1549,6 +1551,8 @@ fn engine(
             next_render_attempt = Instant::now() + Duration::from_millis(500);
             continue;
         }
+        // The cable receives the cleaned microphone only. Hear myself and the
+        // test clip were mixed into the headphone buffer above, not into mic_out.
         if !force_ignore_echo {
             if let Some(output) = mic_render.as_ref() {
                 if output.client.get_available_space_in_frames().unwrap_or(0) >= frames as u32 {
@@ -2022,11 +2026,14 @@ fn scan_captures(
         };
         let members = process_tree_members(app_root, &parents);
         let mut host = previous.map(|spec| spec.host.clone()).unwrap_or_default();
-        let muted = apply_host(pid, &members, &mut host, silence);
+        let chat = keel_engine::is_chat_app(&key);
+        let suppress = crate::winplan::suppress_raw_playback(chat, silence);
+        let muted = apply_host(pid, &members, &mut host, suppress);
         // Only play the captured audio when the raw path is actually suppressed.
         // Otherwise the app would be heard twice: once directly and once through
         // the mix, which is the phasey echo this routing used to produce.
-        let processed_enabled = silence && muted;
+        // Chat apps are always suppressed. Game, Media, and Aux follow the switch.
+        let processed_enabled = crate::winplan::play_captured_mix(chat, silence, muted);
         specs.push(CaptureSpec {
             pid,
             channel,
@@ -2736,7 +2743,8 @@ fn refresh_devices(shared: &Shared, previous: &mut String) {
         shared.control_epoch.fetch_add(1, Ordering::Relaxed);
     }
     let cable = outputs.iter().any(|device| {
-        looks_like_user_cable(&device.description) || looks_like_user_cable(&device.name)
+        crate::winplan::is_standard_vb_cable_playback(&device.description)
+            || crate::winplan::is_standard_vb_cable_playback(&device.name)
     });
     if let Ok(mut slot) = shared.outputs.lock() {
         *slot = outputs;
@@ -2748,7 +2756,7 @@ fn refresh_devices(shared: &Shared, previous: &mut String) {
         let current = warning.clone();
         if cable {
             *warning = Some(
-                "A virtual cable is installed. You can send the cleaned microphone to it.".into(),
+                "VB-CABLE is installed. The cleaned microphone plays into CABLE Input.".into(),
             );
         } else if current
             .as_deref()

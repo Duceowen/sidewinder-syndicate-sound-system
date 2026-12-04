@@ -7,7 +7,15 @@ Sidewinder is a normal Windows program. Pinokio is only an optional launcher.
 Download `Sidewinder-Setup-<version>.zip` from GitHub Releases, unzip it, and
 run `Install Sidewinder.cmd`. The wizard chooses the install folder, optionally
 creates a desktop shortcut, optionally enables Start with Windows, and can
-launch the app when finished. No administrator rights are required.
+launch the app when finished. Sidewinder itself does not need administrator
+rights. If the standard VB-CABLE is not already installed, the wizard fetches
+the unmodified package from VB-Audio and runs VB-Audio's own setup. Windows
+asks for administrator approval for that setup, and you need to restart
+before Discord can select CABLE Output. An existing VB-CABLE is not touched.
+
+The origin of VB-CABLE: www.vb-cable.com
+
+VB-CABLE is a donationware, all participations are welcome.
 
 The installer writes per-user Start Menu shortcuts and can be removed with the
 Uninstall Sidewinder shortcut. Settings and logs are kept on uninstall.

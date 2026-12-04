@@ -668,6 +668,60 @@ impl MicTest {
     }
 }
 
+/// Playback side of the standard VB-CABLE, the device the cleaned microphone
+/// is written to. Recording apps then select CABLE Output.
+///
+/// VB-CABLE A+B, C+D, and other VB-Audio products are not this cable.
+pub fn is_standard_vb_cable_playback(name: &str) -> bool {
+    vb_cable_playback_rank(name) > 0
+}
+
+/// Higher is a better playback endpoint when Windows lists more than one.
+/// Zero means this is not the standard cable's playback side.
+pub fn vb_cable_playback_rank(name: &str) -> i32 {
+    let lower = name.to_ascii_lowercase();
+    if !lower.contains("vb-audio virtual cable") || !lower.contains("cable input") {
+        return 0;
+    }
+    const SKIP: &[&str] = &[
+        "cable-a", "cable-b", "cable-c", "cable-d", "cable a", "cable b", "cable c", "cable d",
+        "hifi", "voicemeeter",
+    ];
+    if SKIP.iter().any(|hint| lower.contains(hint)) {
+        return 0;
+    }
+    if lower.contains("line") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Id of the standard VB-CABLE playback device to use when the person has not
+/// chosen one. `devices` is `(id, friendly name)`.
+pub fn preferred_vb_cable_playback(devices: &[(&str, &str)]) -> Option<String> {
+    devices
+        .iter()
+        .filter_map(|(id, name)| {
+            let rank = vb_cable_playback_rank(name);
+            (rank > 0).then_some((rank, *id))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, id)| id.to_string())
+}
+
+/// Chat apps are heard through Sidewinder, so their own playback is muted.
+/// Other apps follow the existing "hide each app's own playback" switch.
+pub fn suppress_raw_playback(is_chat: bool, silence_apps: bool) -> bool {
+    is_chat || silence_apps
+}
+
+/// Play the captured mix only after the raw playback is actually muted.
+/// Otherwise the person would hear the app twice.
+pub fn play_captured_mix(is_chat: bool, silence_apps: bool, raw_muted: bool) -> bool {
+    suppress_raw_playback(is_chat, silence_apps) && raw_muted
+}
+
 /// This only recognises names. It does not download or bundle anything.
 pub fn looks_like_user_cable(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -743,6 +797,39 @@ mod tests {
         ));
         assert!(sidewinder_channel("Microphone (Streaming Microphone)").is_none());
         assert!(!is_sidewinder_microphone("Streaming Microphone"));
+        assert!(is_standard_vb_cable_playback(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+        assert!(!is_standard_vb_cable_playback(
+            "CABLE Output (VB-Audio Virtual Cable)"
+        ));
+        assert!(!is_standard_vb_cable_playback(
+            "CABLE-A Input (VB-Audio Cable A)"
+        ));
+        assert!(!is_standard_vb_cable_playback(
+            "CABLE Input (VB-Audio Cable A)"
+        ));
+        assert!(!is_standard_vb_cable_playback(
+            "CABLE-C Input (VB-Audio Cable C)"
+        ));
+        assert!(!is_standard_vb_cable_playback(
+            "Hi-Fi Cable Input (VB-Audio Hi-Fi Cable)"
+        ));
+        let devices = [
+            ("line", "Line (CABLE Input (VB-Audio Virtual Cable))"),
+            ("main", "CABLE Input (VB-Audio Virtual Cable)"),
+            ("ab", "CABLE-A Input (VB-Audio Cable A)"),
+        ];
+        assert_eq!(
+            preferred_vb_cable_playback(&devices).as_deref(),
+            Some("main")
+        );
+        assert!(play_captured_mix(true, false, true));
+        assert!(!play_captured_mix(true, false, false));
+        assert!(!play_captured_mix(false, false, true));
+        assert!(play_captured_mix(false, true, true));
+        assert!(suppress_raw_playback(true, false));
+        assert!(!suppress_raw_playback(false, false));
         let mut map = vec![0u8; virtual_mic_map_bytes()];
         let next = publish_virtual_mic(&mut map, 0, &[0.5, -0.25]);
         assert_eq!(next, 2);

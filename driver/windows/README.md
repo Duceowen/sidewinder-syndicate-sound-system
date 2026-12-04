@@ -1,4 +1,10 @@
-# Sidewinder virtual devices
+# Not the Windows microphone
+
+The Windows virtual microphone is the standard VB-CABLE from VB-Audio. The Sidewinder installer fetches that package and runs VB-Audio's setup. This folder does not install a Sidewinder driver and is not part of that path.
+
+The origin of VB-CABLE: www.vb-cable.com
+
+VB-CABLE is a donationware, all participations are welcome.
 
 Sidewinder on Linux already creates Game, Chat, Media, Aux, and a microphone that other programs can select. Windows will not let an ordinary program create those. They appear only after an audio driver is loaded, and Windows loads a new kernel audio driver only when Microsoft has signed it.
 

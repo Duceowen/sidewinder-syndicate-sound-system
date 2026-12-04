@@ -33,6 +33,7 @@ $copies = @(
     @{ From = (Join-Path $root 'STANDALONE.md'); To = 'STANDALONE.md' },
     @{ From = (Join-Path $PSScriptRoot 'TESTING.md'); To = 'TESTING.md' },
     @{ From = (Join-Path $PSScriptRoot 'install-sidewinder.ps1'); To = 'install-sidewinder.ps1' },
+    @{ From = (Join-Path $PSScriptRoot 'install-vb-cable.ps1'); To = 'install-vb-cable.ps1' },
     @{ From = (Join-Path $PSScriptRoot 'uninstall-sidewinder.ps1'); To = 'uninstall-sidewinder.ps1' },
     @{ From = (Join-Path $PSScriptRoot 'Install Sidewinder.cmd'); To = 'Install Sidewinder.cmd' },
     @{ From = (Join-Path $root 'COMMAND-CENTER.md'); To = 'COMMAND-CENTER.md' },
@@ -61,8 +62,16 @@ Sidewinder Syndicate Sound System
 Install: run "Install Sidewinder.cmd" and follow the wizard.
 Portable: run sidewinder-syndicate-sound-system.exe directly.
 
-No Pinokio installation is required. The installer is per-user and does not
-need administrator rights. Settings and logs stay in the user profile.
+No Pinokio installation is required. Sidewinder itself is per-user.
+If the standard VB-CABLE is not already installed, the installer fetches the
+unmodified package from VB-Audio and runs VB-Audio's own setup. That step
+needs administrator approval, and Windows must be restarted before Discord
+can select CABLE Output. An existing VB-CABLE is not reinstalled.
+
+The origin of VB-CABLE: www.vb-cable.com
+VB-CABLE is a donationware, all participations are welcome.
+
+Settings and logs stay in the user profile.
 
 Uninstall: use the Uninstall Sidewinder shortcut or run uninstall-sidewinder.ps1.
 '@

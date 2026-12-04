@@ -376,6 +376,10 @@ pub struct Config {
     pub windows_park_device: String,
     /// Windows: play the cleaned microphone into this output (the playback side of a cable).
     pub windows_mic_cable: String,
+    /// True after the person picks the virtual microphone, including None.
+    /// An empty value with this still false is filled with standard VB-CABLE.
+    #[serde(default)]
+    pub windows_mic_cable_chosen: bool,
     #[serde(deserialize_with = "deserialize_channels")]
     pub channels: [ChannelConfig; 4],
     pub pins: Vec<Pin>,
@@ -430,6 +434,7 @@ impl Default for Config {
             force_ignore_echo: false,
             windows_park_device: String::new(),
             windows_mic_cable: String::new(),
+            windows_mic_cable_chosen: false,
             channels: {
                 let mut channels: [ChannelConfig; 4] =
                     std::array::from_fn(|_| ChannelConfig::default());

@@ -17,3 +17,6 @@ Remove-Item -LiteralPath (Join-Path ([Environment]::GetFolderPath('Desktop')) 'S
 Write-Host "Sidewinder removed from $installDir"
 Write-Host 'Settings and logs were kept.'
 Write-Host 'To remove settings too, delete %APPDATA%\Keel and %LOCALAPPDATA%\Keel.'
+Write-Host 'VB-CABLE was left installed. It is a separate VB-Audio program.'
+Write-Host 'The origin of VB-CABLE: www.vb-cable.com'
+Write-Host 'VB-CABLE is a donationware, all participations are welcome.'
