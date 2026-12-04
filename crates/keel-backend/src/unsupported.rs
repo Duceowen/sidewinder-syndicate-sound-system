@@ -13,6 +13,14 @@ impl Session {
         Err("Keel does not have an audio backend for this operating system yet.".into())
     }
 
+    pub fn arm_mic_test(&self) {}
+
+    pub fn replay_mic_test(&self) {}
+
+    pub fn mic_test_state(&self) -> u8 {
+        0
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
             apps: Vec::new(),

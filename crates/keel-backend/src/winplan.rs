@@ -8,7 +8,9 @@
 //! how a device id is wrapped for the per-app endpoint API, and which
 //! installed devices look like a cable the user added themselves.
 
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 use keel_config::Pin;
 use rtrb::{Consumer, Producer};
@@ -500,6 +502,92 @@ pub fn quote_login_command(exe: &str) -> String {
     }
 }
 
+/// Two seconds of stereo microphone audio for the test button.
+pub const MIC_TEST_SAMPLES: usize = 48_000 * 2 * 2;
+
+/// Records the processed microphone, then plays that clip into the headphones.
+///
+/// The audio thread is the only one that touches `samples`, and only while
+/// `state` is recording or playing. The window only reads `state` and flips it
+/// with `arm` or `replay`. No lock.
+pub struct MicTest {
+    state: AtomicU8,
+    pos: AtomicU32,
+    filled: AtomicBool,
+    samples: UnsafeCell<Box<[f32]>>,
+}
+
+unsafe impl Sync for MicTest {}
+
+impl MicTest {
+    pub const IDLE: u8 = 0;
+    pub const RECORDING: u8 = 1;
+    pub const PLAYING: u8 = 2;
+
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::IDLE),
+            pos: AtomicU32::new(0),
+            filled: AtomicBool::new(false),
+            samples: UnsafeCell::new(vec![0.0; MIC_TEST_SAMPLES].into_boxed_slice()),
+        }
+    }
+
+    pub fn state(&self) -> u8 {
+        self.state.load(Ordering::Relaxed)
+    }
+
+    /// Start a new recording. Playback of the previous clip stops.
+    pub fn arm(&self) {
+        self.pos.store(0, Ordering::Relaxed);
+        self.filled.store(false, Ordering::Relaxed);
+        self.state.store(Self::RECORDING, Ordering::Release);
+    }
+
+    /// Play the last clip again. Does nothing until a recording has finished.
+    pub fn replay(&self) {
+        if !self.filled.load(Ordering::Acquire) {
+            return;
+        }
+        self.pos.store(0, Ordering::Relaxed);
+        self.state.store(Self::PLAYING, Ordering::Release);
+    }
+
+    /// Mix one block. `mic` is the processed microphone. Playback is added only
+    /// to `headphones`, never back into the microphone.
+    pub fn service(&self, mic: &[f32], headphones: &mut [f32]) {
+        let state = self.state.load(Ordering::Acquire);
+        if state == Self::RECORDING {
+            let pos = self.pos.load(Ordering::Relaxed) as usize;
+            let buf = unsafe { &mut *self.samples.get() };
+            let room = buf.len().saturating_sub(pos);
+            let n = mic.len().min(room);
+            buf[pos..pos + n].copy_from_slice(&mic[..n]);
+            let next = pos + n;
+            self.pos.store(next as u32, Ordering::Relaxed);
+            if next >= buf.len() {
+                self.filled.store(true, Ordering::Release);
+                self.pos.store(0, Ordering::Relaxed);
+                self.state.store(Self::PLAYING, Ordering::Release);
+            }
+        } else if state == Self::PLAYING {
+            let pos = self.pos.load(Ordering::Relaxed) as usize;
+            let buf = unsafe { &*self.samples.get() };
+            let room = buf.len().saturating_sub(pos);
+            let n = headphones.len().min(room);
+            for i in 0..n {
+                let sample = headphones[i] + buf[pos + i] * 0.8;
+                headphones[i] = sample.clamp(-1.0, 1.0);
+            }
+            let next = pos + n;
+            self.pos.store(next as u32, Ordering::Relaxed);
+            if next >= buf.len() {
+                self.state.store(Self::IDLE, Ordering::Release);
+            }
+        }
+    }
+}
+
 /// This only recognises names. It does not download or bundle anything.
 pub fn looks_like_user_cable(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -866,6 +954,31 @@ mod tests {
         assert!(both.enabled);
         assert!(both.remove_legacy);
         assert!(both.install_current.is_none());
+    }
+
+    #[test]
+    #[test]
+    fn mic_test_records_then_plays_into_the_headphones_only() {
+        let test = MicTest::new();
+        assert_eq!(test.state(), MicTest::IDLE);
+        test.replay();
+        assert_eq!(test.state(), MicTest::IDLE);
+        test.arm();
+        assert_eq!(test.state(), MicTest::RECORDING);
+        let chunk = vec![0.25f32; 256];
+        let mut phones = vec![0.1f32; 256];
+        let mut fed = 0usize;
+        while test.state() == MicTest::RECORDING {
+            let before = phones[0];
+            test.service(&chunk, &mut phones);
+            assert_eq!(phones[0], before, "recording must not play into the headphones");
+            fed += chunk.len();
+            assert!(fed < MIC_TEST_SAMPLES + chunk.len());
+        }
+        assert_eq!(test.state(), MicTest::PLAYING);
+        phones.fill(0.0);
+        test.service(&chunk, &mut phones);
+        assert!((phones[0] - 0.2).abs() < 1.0e-5, "playback level {}", phones[0]);
     }
 
     #[test]

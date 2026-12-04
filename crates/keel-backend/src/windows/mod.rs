@@ -34,7 +34,7 @@ use wasapi::{
 use crate::model::{load_f32, store_f32};
 use crate::winplan::{
     capture_plan, capture_roots, looks_like_user_cable, process_tree_members, push_pending,
-    CaptureCandidate, ClockBuffer,
+    CaptureCandidate, ClockBuffer, MicTest,
 };
 use crate::{AudioDevice, Snapshot};
 
@@ -101,6 +101,7 @@ struct Shared {
     enroll_elapsed: AtomicU32,
     enroll_peak: AtomicU32,
     warning: Mutex<Option<String>>,
+    mic_test: MicTest,
 }
 
 pub struct Session {
@@ -178,6 +179,7 @@ impl Session {
             enroll_peak: AtomicU32::new(0),
             target_enrollment: Mutex::new(None),
             warning: Mutex::new(None),
+            mic_test: MicTest::new(),
         });
         let running = Arc::new(AtomicBool::new(true));
         let (scan_tx, scan_rx) = mpsc::channel();
@@ -211,6 +213,18 @@ impl Session {
             thread,
             control_thread: Some(control_thread),
         })
+    }
+
+    pub fn arm_mic_test(&self) {
+        self.shared.mic_test.arm();
+    }
+
+    pub fn replay_mic_test(&self) {
+        self.shared.mic_test.replay();
+    }
+
+    pub fn mic_test_state(&self) -> u8 {
+        self.shared.mic_test.state()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1316,17 +1330,17 @@ fn engine(
             }
         }
         let force_ignore_echo = shared.force_ignore_echo.load(Ordering::Relaxed);
-        let monitoring = shared.monitor_mic.load(Ordering::Relaxed);
-        // Raw is a separate, always-on signal. It deliberately ignores the
-        // voice model, gate, compressor, mic mute, and force_ignore_echo.
-        let raw_sidetone = monitoring && shared.sidetone_raw.load(Ordering::Relaxed);
-        let ambient_sidetone = monitoring && shared.sidetone_ambient.load(Ordering::Relaxed);
-        let cleaned_sidetone = monitoring && !raw_sidetone && !ambient_sidetone && !force_ignore_echo;
-        let own_sidetone = monitoring
+        let gain = load_f32(shared.sidetone_volume.load(Ordering::Relaxed));
+        // The slider is the switch. A saved volume above zero is heard even
+        // when the older monitor checkbox was left off.
+        let hear = gain > 0.001;
+        let raw_sidetone = hear && shared.sidetone_raw.load(Ordering::Relaxed);
+        let ambient_sidetone = hear && shared.sidetone_ambient.load(Ordering::Relaxed);
+        let cleaned_sidetone = hear && !raw_sidetone && !ambient_sidetone && !force_ignore_echo;
+        let own_sidetone = hear
             && !control.sidetone_output.is_empty()
             && control.sidetone_output != *playback;
         let sidetone_id: &str = if own_sidetone { control.sidetone_output.as_str() } else { "" };
-        let gain = load_f32(shared.sidetone_volume.load(Ordering::Relaxed));
         buffers.sidetone.fill(0.0);
         buffers.aec_residual.fill(0.0);
         if raw_sidetone {
@@ -1378,7 +1392,7 @@ fn engine(
             }
             limit_samples(&mut buffers.sidetone);
         }
-        if monitoring {
+        if hear {
             if own_sidetone {
                 write_extra(&mut extras, sidetone_id, &buffers.sidetone, &mut buffers.channel_bytes);
             } else {
@@ -1386,7 +1400,9 @@ fn engine(
                 mix_sidetone(&mut buffers.headphones, &buffers.sidetone, 1.0);
             }
         }
-        let side_peak = if monitoring {
+        // The test clip is mixed after sidetone, and only into the headphones.
+        shared.mic_test.service(&buffers.mic_out, &mut buffers.headphones);
+        let side_peak = if hear {
             buffers
                 .sidetone
                 .iter()
