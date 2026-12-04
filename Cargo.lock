@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "command-center"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "eframe",
  "egui",
@@ -1803,7 +1803,7 @@ dependencies = [
 
 [[package]]
 name = "keel-app"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "eframe",
  "egui",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "keel-backend"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "keel-config",
  "keel-dsp",
@@ -1838,7 +1838,7 @@ dependencies = [
 
 [[package]]
 name = "keel-config"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "keel-dsp",
  "serde",
@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "keel-dsp"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "dfn3_rs",
  "hush-vani",
@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "keel-engine"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "keel-config",
  "keel-dsp",
