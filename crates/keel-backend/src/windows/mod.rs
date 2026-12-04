@@ -597,12 +597,14 @@ pub fn reconcile_login_startup() -> Result<bool, String> {
 #[derive(Clone, PartialEq)]
 struct HostState {
     /// True when we have successfully muted the app's raw Windows session.
-    /// Process-loopback capture still sees the audio, so this suppresses the
-    /// raw path without moving the app to a silent device.
     muted: bool,
     last_note: String,
     desired_silence: bool,
     next_policy_attempt: Instant,
+    /// Muting this app silenced the capture. Leave its own playback on.
+    gave_up: bool,
+    /// When replay (mute + mix) started. None while the app plays itself.
+    replay_since: Option<Instant>,
 }
 
 impl Default for HostState {
@@ -612,6 +614,8 @@ impl Default for HostState {
             last_note: String::new(),
             desired_silence: false,
             next_policy_attempt: Instant::now(),
+            gave_up: false,
+            replay_since: None,
         }
     }
 }
@@ -1136,9 +1140,21 @@ fn engine(
                 capture.was_processed = capture.processed_enabled;
             }
             if !capture.processed_enabled {
-                // Drain to prevent producer backlog while capture is disabled.
-                let _ = capture.consumer.read(&mut buffers.chunk);
-                capture.capture_peak = 0.0;
+                // Still measure the capture. A silent reading is why we refuse
+                // to mute the app. Do not mix it: the app's own playback is on.
+                let got = capture.consumer.read(&mut buffers.chunk);
+                let mut peak = 0.0f32;
+                for sample in &buffers.chunk[..got] {
+                    let level = sample.abs();
+                    if level > peak {
+                        peak = level;
+                    }
+                }
+                capture.capture_peak = if got == 0 {
+                    capture.capture_peak * 0.85
+                } else {
+                    peak.max(capture.capture_peak * 0.85)
+                };
                 static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
                 let prev = LAST.load(Ordering::Relaxed);
@@ -1729,10 +1745,9 @@ fn note_once(host: &mut HostState, message: String) {
 
 /// Suppress an app's raw playback by muting its Windows audio session.
 ///
-/// Process-loopback capture taps the app's stream before the session mute, so
-/// Keel still receives the audio while the user only hears the processed mix.
-/// This replaces the old "move the app to a silent sink" trick, which was both
-/// fragile and left apps with no sound when Keel failed to clean up.
+/// Process-loopback does not reliably survive a session mute: on some PCs the
+/// mute silences the loopback as well. Callers must only mute after the
+/// capture is known to be audible, and must undo it if the capture then dies.
 ///
 /// Returns true when the raw path is reliably muted.
 fn apply_host(pid: u32, members: &[u32], host: &mut HostState, silence: bool) -> bool {
@@ -1825,6 +1840,13 @@ fn control_thread(
                     // couple of scans before switching, so transient routing
                     // or session flaps can't repeatedly reset the capture path.
                     let desired = spec.processed_enabled;
+                    // Chat switches immediately. Waiting an extra scan mutes the
+                    // app before the mix starts, which is the dropout.
+                    let settle = if keel_engine::is_chat_app(&spec.key) {
+                        1
+                    } else {
+                        PROCESSED_STABLE_SCANS
+                    };
                     let applied = processed_applied
                         .get(&spec.pid)
                         .copied()
@@ -1837,7 +1859,7 @@ fn control_thread(
                             .copied()
                             .unwrap_or(0)
                             .saturating_add(1);
-                        if streak >= PROCESSED_STABLE_SCANS {
+                        if streak >= settle {
                             let _ = commands.send(CaptureCommand::Processed {
                                 pid: spec.pid,
                                 enabled: desired,
@@ -1933,6 +1955,15 @@ fn scan_captures(
     let pins = shared.pins.lock().map(|g| g.clone()).unwrap_or_default();
     let route = shared.route_unassigned.load(Ordering::Relaxed);
     let sessions = list_sessions();
+    let capture_peaks: HashMap<u32, f32> = shared
+        .apps
+        .lock()
+        .map(|apps| {
+            apps.iter()
+                .filter_map(|app| app.pid.map(|pid| (pid, app.capture_peak)))
+                .collect()
+        })
+        .unwrap_or_default();
     let playing = apps_from_sessions(&sessions);
     let (running, parents) = process_snapshot();
     let mut candidates = Vec::new();
@@ -2027,13 +2058,49 @@ fn scan_captures(
         let members = process_tree_members(app_root, &parents);
         let mut host = previous.map(|spec| spec.host.clone()).unwrap_or_default();
         let chat = keel_engine::is_chat_app(&key);
-        let suppress = crate::winplan::suppress_raw_playback(chat, silence);
-        let muted = apply_host(pid, &members, &mut host, suppress);
-        // Only play the captured audio when the raw path is actually suppressed.
-        // Otherwise the app would be heard twice: once directly and once through
-        // the mix, which is the phasey echo this routing used to produce.
-        // Chat apps are always suppressed. Game, Media, and Aux follow the switch.
-        let processed_enabled = crate::winplan::play_captured_mix(chat, silence, muted);
+        let processed_enabled = if chat {
+            let capture_audible =
+                capture_peaks.get(&pid).copied().unwrap_or(0.0) >= crate::winplan::CAPTURE_AUDIBLE;
+            let session_audible = sessions
+                .iter()
+                .filter(|hit| members.contains(&hit.pid))
+                .map(|hit| hit.peak)
+                .fold(0.0f32, f32::max)
+                >= crate::winplan::SESSION_AUDIBLE;
+            let replay_settled = host
+                .replay_since
+                .is_some_and(|started| started.elapsed() >= Duration::from_millis(400));
+            let listen = crate::winplan::next_listen(
+                crate::winplan::ListenState {
+                    gave_up: host.gave_up,
+                    replaying: host.replay_since.is_some(),
+                },
+                true,
+                capture_audible,
+                session_audible,
+                replay_settled,
+            );
+            host.gave_up = listen.gave_up;
+            if listen.replaying {
+                if host.replay_since.is_none() {
+                    host.replay_since = Some(Instant::now());
+                    log::info!(
+                        "replaying {label} (pid {pid}) because its capture is audible"
+                    );
+                }
+            } else if host.replay_since.is_some() {
+                host.replay_since = None;
+                log::info!(
+                    "leaving {label} (pid {pid}) unmuted because muting silenced its capture"
+                );
+            }
+            let muted = apply_host(pid, &members, &mut host, listen.replaying);
+            // Mix only while the raw path is actually muted, so the two are not heard together.
+            listen.replaying && muted
+        } else {
+            let muted = apply_host(pid, &members, &mut host, silence);
+            silence && muted
+        };
         specs.push(CaptureSpec {
             pid,
             channel,

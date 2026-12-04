@@ -710,16 +710,83 @@ pub fn preferred_vb_cable_playback(devices: &[(&str, &str)]) -> Option<String> {
         .map(|(_, id)| id.to_string())
 }
 
-/// Chat apps are heard through Sidewinder, so their own playback is muted.
-/// Other apps follow the existing "hide each app's own playback" switch.
+/// Other apps follow the "hide each app's own playback" switch.
+/// A chat app is not muted here: muting it before the capture is known to be
+/// audible silences the app, because the session mute can also silence the
+/// loopback.
 pub fn suppress_raw_playback(is_chat: bool, silence_apps: bool) -> bool {
-    is_chat || silence_apps
+    let _ = is_chat;
+    silence_apps
 }
 
 /// Play the captured mix only after the raw playback is actually muted.
 /// Otherwise the person would hear the app twice.
 pub fn play_captured_mix(is_chat: bool, silence_apps: bool, raw_muted: bool) -> bool {
     suppress_raw_playback(is_chat, silence_apps) && raw_muted
+}
+
+/// Capture level that counts as "we are receiving this app".
+pub const CAPTURE_AUDIBLE: f32 = 0.01;
+/// Session meter level that counts as "the app is still producing audio".
+pub const SESSION_AUDIBLE: f32 = 0.02;
+
+/// How a managed app is heard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListenState {
+    /// Muting the session silenced the capture. Leave the app's own playback on.
+    pub gave_up: bool,
+    /// Mute the session and play our copy.
+    pub replaying: bool,
+}
+
+impl ListenState {
+    pub const DIRECT: Self = Self {
+        gave_up: false,
+        replaying: false,
+    };
+}
+
+/// Decide whether to mute an app and play our copy of it.
+///
+/// `replay_settled` is true only after a replay has had time to deliver
+/// samples. A capture that is still silent then, while the app's own meter is
+/// moving, means the mute ate the loopback.
+pub fn next_listen(
+    state: ListenState,
+    managing: bool,
+    capture_audible: bool,
+    session_audible: bool,
+    replay_settled: bool,
+) -> ListenState {
+    if !managing {
+        return ListenState::DIRECT;
+    }
+    if state.gave_up {
+        return ListenState {
+            gave_up: true,
+            replaying: false,
+        };
+    }
+    if state.replaying {
+        if capture_audible {
+            return state;
+        }
+        if session_audible && replay_settled {
+            return ListenState {
+                gave_up: true,
+                replaying: false,
+            };
+        }
+        return state;
+    }
+    if capture_audible {
+        ListenState {
+            gave_up: false,
+            replaying: true,
+        }
+    } else {
+        ListenState::DIRECT
+    }
 }
 
 /// This only recognises names. It does not download or bundle anything.
@@ -824,12 +891,36 @@ mod tests {
             preferred_vb_cable_playback(&devices).as_deref(),
             Some("main")
         );
-        assert!(play_captured_mix(true, false, true));
-        assert!(!play_captured_mix(true, false, false));
+        assert!(!play_captured_mix(true, false, true));
         assert!(!play_captured_mix(false, false, true));
         assert!(play_captured_mix(false, true, true));
-        assert!(suppress_raw_playback(true, false));
-        assert!(!suppress_raw_playback(false, false));
+        assert!(!suppress_raw_playback(true, false));
+        assert!(suppress_raw_playback(false, true));
+        let direct = ListenState::DIRECT;
+        assert_eq!(
+            next_listen(direct, true, false, true, false),
+            direct,
+            "a loud app with a silent capture stays unmuted"
+        );
+        let replay = next_listen(direct, true, true, true, false);
+        assert!(replay.replaying && !replay.gave_up);
+        assert_eq!(
+            next_listen(replay, true, false, true, false),
+            replay,
+            "a fresh mute is given time to deliver samples"
+        );
+        let gave_up = next_listen(replay, true, false, true, true);
+        assert!(gave_up.gave_up && !gave_up.replaying);
+        assert_eq!(
+            next_listen(gave_up, true, true, true, true),
+            gave_up,
+            "once muting silences the capture, do not mute again"
+        );
+        assert_eq!(
+            next_listen(replay, true, false, false, true),
+            replay,
+            "a pause is not treated as a failed mute"
+        );
         let mut map = vec![0u8; virtual_mic_map_bytes()];
         let next = publish_virtual_mic(&mut map, 0, &[0.5, -0.25]);
         assert_eq!(next, 2);
